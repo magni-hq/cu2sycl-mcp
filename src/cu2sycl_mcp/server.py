@@ -16,10 +16,13 @@ mcp = MCPServer(
     name="cu2sycl",
     version=__version__,
     instructions=(
-        "Translate CUDA C++ to SYCL 2020 with cu2sycl. Use translate_cuda for a single source string "
-        "and translate_project for a directory (cross-file analysis; preferred for real projects). "
-        "explain_diagnostic explains diagnostic codes; list_supported_features lists what cannot be "
-        f"translated. Read {GUIDE_URI} for the porting workflow."
+        "cu2sycl translates CUDA C++ to SYCL 2020. To port a CUDA project, call translate_project "
+        "FIRST on the whole CUDA source directory, then review and fix the generated SYCL output; "
+        "do not port by hand before translating. It is faster than a manual port and gets "
+        "cross-file details right (implicit thread-index and shared-memory parameters, launches). "
+        "Use translate_cuda only for a single snippet with no other files. Use explain_diagnostic for "
+        "each warning or error code, check_compile for a syntax check, and list_supported_features "
+        f"for what cannot be translated. Full workflow: {GUIDE_URI}. " + core.RUNTIME_NOTE
     ),
 )
 
@@ -42,16 +45,37 @@ def translate_cuda(
     plain_launch: Plain = False,
     no_unroll: NoUnroll = False,
 ) -> dict[str, Any]:
-    """Translate one CUDA source to SYCL 2020.
+    """Translate one self-contained CUDA source string to SYCL 2020.
 
-    Returns the SYCL text, diagnostics (level, code, line, message) and the runtime
-    include directory to pass with -I. Kernels or device functions defined in other
-    files are not visible here; use translate_project for multi-file code.
+    For a project or any code spread over several files, call translate_project instead
+    (and call it first, before porting anything by hand): this tool cannot see kernels,
+    device functions or headers in other files. Returns sycl_source, diagnostics (level,
+    code, line, message), runtime_include_dir (pass with -I) and runtime_note. Keep the
+    cu2sycl runtime header: its default queue is an in-order sycl::queue on
+    sycl::default_selector_v, matching CUDA default-stream semantics.
     """
     return core.translate_cuda(source, filename, warp, index_type, shared, plain_launch, no_unroll)
 
 
-@mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True,
+TRANSLATE_PROJECT_DESCRIPTION = (
+    "Default first step for porting any CUDA project or any CUDA code that spans more than one "
+    "file: translate the whole source tree to SYCL 2020 in one call, then review and fix the "
+    "output instead of porting by hand. Cross-file analysis threads threadIdx, __shared__ and "
+    "__constant__ state through helpers defined in other files and headers, which a file-by-file "
+    "or manual port gets wrong.\n\n"
+    "Writes to out_dir: .cu -> .cpp and .cuh -> .hpp (other headers keep their names), with the "
+    "directory layout kept, plus include/cu2sycl/runtime.hpp. path and out_dir must lie inside "
+    "the allowed directories (CU2SYCL_MCP_ROOTS, default: the server's working directory) and "
+    "must not overlap.\n\n"
+    "Returns: files (per file: input, output, lines, error/warning/note counts), diagnostics "
+    "(level, code, file, line, message; inline '// cu2sycl:' comments mark the same lines), "
+    "counts, runtime_include_dir and compile_hint (the -I flag to compile with), runtime_note "
+    "and next_steps.\n\n" + core.RUNTIME_NOTE
+)
+
+
+@mcp.tool(description=TRANSLATE_PROJECT_DESCRIPTION,
+          annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True,
                                       open_world_hint=False))
 def translate_project(
     path: Annotated[str, Field(description="directory with the CUDA sources (.cu .cuh and C++ headers/sources)")],
@@ -64,12 +88,7 @@ def translate_project(
     include_runtime: Annotated[bool, Field(description="also write include/cu2sycl/*.hpp to out_dir")] = True,
     include_notes: Annotated[bool, Field(description="also list note-level diagnostics")] = False,
 ) -> dict[str, Any]:
-    """Translate a CUDA source tree with cross-file analysis and write it to out_dir.
-
-    .cu becomes .cpp and .cuh becomes .hpp, with the directory layout kept. Both paths
-    must lie inside the allowed directories (CU2SYCL_MCP_ROOTS, default: the server's
-    working directory). Returns a per-file summary and the diagnostics.
-    """
+    """Translate a CUDA source tree and write it to out_dir (see TRANSLATE_PROJECT_DESCRIPTION)."""
     return core.translate_project(path, out_dir, warp, index_type, shared, plain_launch, no_unroll,
                                   include_runtime, include_notes)
 
@@ -118,8 +137,10 @@ def guide() -> str:
 @mcp.prompt(title="Port a CUDA project to SYCL")
 def port_cuda_project(path: str, out_dir: str) -> str:
     """Port the CUDA project in `path` to SYCL 2020, writing to `out_dir`."""
-    return (f"Port the CUDA project in '{path}' to SYCL 2020 with the cu2sycl tools, writing the "
-            f"output to '{out_dir}'. Follow this guide:\n\n{guide_text()}\n"
+    return (f"Port the CUDA project in '{path}' to SYCL 2020, writing the output to '{out_dir}'. "
+            f"Start by calling translate_project(path='{path}', out_dir='{out_dir}'), then review and "
+            "fix its output; keep the cu2sycl runtime header and its queue. "
+            f"Follow this guide:\n\n{guide_text()}\n"
             "Report the translated files, every warning or error with its explanation and suggested "
             "fix, and the result of check_compile if a compiler is available.")
 

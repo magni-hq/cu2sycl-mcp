@@ -35,6 +35,18 @@ CXX_EXTS = {".h", ".hpp", ".hh", ".cpp", ".cc", ".cxx", ".inl"}
 RUNTIME_DIR = Path(cu2sycl.__file__).resolve().parent / "runtime"
 RUNTIME_HEADER = RUNTIME_DIR / "cu2sycl" / "runtime.hpp"
 
+# What the generated code's queue is (checked against cu2sycl/runtime.hpp). Agents
+# that could not tell tended to delete the runtime and rewrite the queue setup.
+RUNTIME_NOTE = (
+    "Keep the cu2sycl runtime headers (include/cu2sycl/*.hpp) and the generated queue code; "
+    "they are part of the output, not scaffolding to replace. cu2sycl::default_queue() is a "
+    "sycl::queue on the device chosen by sycl::default_selector_v, created with "
+    "sycl::property::queue::in_order(), so commands run in submission order like CUDA's "
+    "default stream. Each cudaStream_t is another in-order sycl::queue on the same device "
+    "and context. Choose the device at run time with ONEAPI_DEVICE_SELECTOR (e.g. "
+    "ONEAPI_DEVICE_SELECTOR=opencl:cpu) instead of editing the code."
+)
+
 ROOTS_ENV = "CU2SYCL_MCP_ROOTS"
 MAX_SOURCE_BYTES = 8 * 1024 * 1024
 MAX_PROJECT_FILES = 5000
@@ -99,6 +111,7 @@ def translate_cuda(source: str, filename: str = "kernel.cu", warp: str = "faithf
         "runtime_include_dir": str(RUNTIME_DIR),
         "runtime_headers": _needed_headers(r.text),
         "compile_hint": f'icpx -fsycl -I "{RUNTIME_DIR}" {r.out_path.name}',
+        "runtime_note": RUNTIME_NOTE,
     }
 
 
@@ -203,4 +216,11 @@ def _translate_project(path: str, out_dir: str, warp: str = "faithful", index_ty
         "runtime_include_dir": str(out / "include") if include_runtime else str(RUNTIME_DIR),
         "compile_hint": f'icpx -fsycl -I "{out / "include"}" <file>.cpp'
                         if include_runtime else f'icpx -fsycl -I "{RUNTIME_DIR}" <file>.cpp',
+        "runtime_note": RUNTIME_NOTE,
+        "next_steps": (
+            "Review the files with warnings or errors first (explain_diagnostic gives the fix for "
+            "each code), fix the CUDA source and re-run translate_project, or edit the SYCL output "
+            "in place. Then compile with the include directory above (check_compile can do a "
+            "syntax check) and run the program's own tests."
+        ),
     }

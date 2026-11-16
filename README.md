@@ -18,6 +18,12 @@ It runs over stdio.
 | `check_compile(sycl_source=None, out_dir=None, target="cpu"\|"nvptx")` | Syntax-check SYCL output with a local SYCL compiler, if one is installed. Otherwise returns `available: false`. |
 | `list_supported_features()` | Supported, approximated and unsupported CUDA constructs, and the translation options. |
 
+The server instructions and tool descriptions tell assistants to call
+`translate_project` first and then review and fix the output, rather than porting by
+hand. They also say to keep the cu2sycl runtime header: its default queue is an
+in-order `sycl::queue` on `sycl::default_selector_v`, matching CUDA's default stream.
+The device is chosen at run time with `ONEAPI_DEVICE_SELECTOR`.
+
 It also provides the resource `cu2sycl://guide` (how to port a CUDA project with
 cu2sycl) and the prompt `port_cuda_project(path, out_dir)`.
 

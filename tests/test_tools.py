@@ -295,3 +295,36 @@ def test_guide_and_prompt():
     assert "translate_project" in server.guide()
     p = server.port_cuda_project("src", "out")
     assert "'src'" in p and "explain_diagnostic" in p
+
+
+# --------------------------------------------------------------------------- workflow guidance
+
+def _says_keep_runtime(text: str) -> None:
+    for s in ("sycl::default_selector_v", "in_order", "default stream", "Keep"):
+        assert s in text, s
+
+
+def test_runtime_note_matches_runtime_header():
+    """The queue description we give agents is what cu2sycl's runtime really does."""
+    hdr = core.RUNTIME_HEADER.read_text(encoding="utf-8")
+    assert "default_queue()" in hdr
+    assert "sycl::default_selector_v" in hdr
+    assert "sycl::property::queue::in_order()" in hdr
+    _says_keep_runtime(core.RUNTIME_NOTE)
+
+
+def test_results_carry_runtime_note(roots):
+    _says_keep_runtime(server.translate_cuda(SAXPY)["runtime_note"])
+    r = server.translate_project(str(make_project(roots)), str(roots / "sycl"))
+    _says_keep_runtime(r["runtime_note"])
+    assert "explain_diagnostic" in r["next_steps"]
+
+
+def test_guide_recommends_translate_first():
+    g = server.guide()
+    head = g[:600]
+    assert "call `translate_project` first" in head and "review and fix" in head
+    assert g.index("translate_project") < g.index("list_supported_features")
+    _says_keep_runtime(g.replace("Keep it", "Keep"))
+    p = server.port_cuda_project("src", "out")
+    assert "Start by calling translate_project(path='src', out_dir='out')" in p

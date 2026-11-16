@@ -21,6 +21,16 @@ async def _exercise(client: Client) -> None:
     assert schema["required"] == ["source"]
     assert set(schema["properties"]["warp"]["enum"]) == {"faithful", "fast"}
 
+    # workflow guidance: translate_project first, keep the runtime and its queue
+    desc = {t.name: t.description for t in tools.tools}
+    tp = desc["translate_project"]
+    assert tp.startswith("Default first step for porting any CUDA project")
+    assert "more than one file" in tp and "Returns:" in tp
+    for s in ("sycl::default_selector_v", "in_order", "default stream", "Keep"):
+        assert s in tp and s in client.instructions, s
+    assert "translate_project" in desc["translate_cuda"]
+    assert "call translate_project FIRST" in client.instructions
+
     r = await client.call_tool("translate_cuda", {"source": "__global__ void k(int* a) { a[threadIdx.x] = 1; }\n"})
     assert not r.is_error
     assert "sycl::nd_item" in r.structured_content["sycl_source"]
