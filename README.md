@@ -12,30 +12,41 @@ It runs over stdio.
 
 | tool | what it does |
 |---|---|
-| `translate_cuda(source, filename="kernel.cu", warp, index_type, shared, plain_launch, no_unroll)` | Translate one CUDA source string. Returns the SYCL text, diagnostics (`level`, `code`, `file`, `line`, `message`) and the runtime include directory. |
-| `translate_project(path, out_dir, ..., include_runtime=True, include_notes=False)` | Translate a directory with cross-file analysis, write the output tree plus `include/cu2sycl/runtime.hpp`, and return a per-file summary and diagnostics. |
-| `explain_diagnostic(code)` | What a cu2sycl diagnostic code (for example `PARTIAL-MASK`) means and how to fix it. |
-| `check_compile(sycl_source=None, out_dir=None, target="cpu"\|"nvptx")` | Syntax-check SYCL output with a local SYCL compiler, if one is installed. Otherwise returns `available: false`. |
-| `list_supported_features()` | Supported, approximated and unsupported CUDA constructs, and the translation options. |
+| `translate_project(path, out_dir, flags=[], overwrite=false)` | The main tool. Translates a CUDA directory (cross-file analysis) or a single `.cu` file and writes the SYCL tree plus `include/cu2sycl/` to `out_dir`. Returns the files written, diagnostics grouped by code with a fix for each, files it did not translate (build files, data), and next steps. |
+| `translate_cuda(source, filename="kernel.cu", flags=[])` | Translates a CUDA snippet passed as text, without file access. Returns a one-line JSON header (diagnostics with fixes), a blank line, then the SYCL source. |
+| `check_compile(path="", sycl_source="", target="cpu"\|"nvptx", flags=[])` | Syntax-checks a translated directory, a `.cpp` file or SYCL text with a local SYCL compiler, if one is installed. Returns the first errors of each failing file. |
 
-The server instructions and tool descriptions tell assistants to call
-`translate_project` first and then review and fix the output, rather than porting by
-hand. They also say to keep the cu2sycl runtime header: its default queue is an
-in-order `sycl::queue` on `sycl::default_selector_v`, matching CUDA's default stream.
-The device is chosen at run time with `ONEAPI_DEVICE_SELECTOR`.
+There is also a resource, `cu2sycl://guide` (how to port a CUDA project, and what
+cu2sycl cannot translate), and a prompt, `port_cuda_project(path, out_dir)`.
 
-It also provides the resource `cu2sycl://guide` (how to port a CUDA project with
-cu2sycl) and the prompt `port_cuda_project(path, out_dir)`.
+`flags` are the cu2sycl command-line translation flags. The defaults are CUDA-exact:
 
-The translation options match the cu2sycl command line:
+| flag | effect |
+|---|---|
+| `--warp=fast` | raw SYCL sub-group shuffles instead of CUDA-exact out-of-range semantics |
+| `--index-type=native` | `size_t` thread indices instead of 32-bit unsigned |
+| `--shared=accessor` | portable `local_accessor` instead of DPC++ `group_local_memory` |
+| `--plain-launch` | `q.parallel_for`/`q.memcpy` instead of the event-free `cu2sycl::launch` wrappers |
+| `--no-unroll` | no added `#pragma unroll` |
 
-| option | values | CLI flag |
-|---|---|---|
-| `warp` | `faithful` (CUDA-exact shuffles, default), `fast` | `--warp` |
-| `index_type` | `faithful` (32-bit unsigned indices, default), `native` (`size_t`) | `--index-type` |
-| `shared` | `group-local` (default), `accessor` (portable `local_accessor`) | `--shared` |
-| `plain_launch` | `false` (default) / `true` | `--plain-launch` |
-| `no_unroll` | `false` (default) / `true` | `--no-unroll` |
+### Designed for agents
+
+* **Small context cost.** About 680 tokens (o200k) of tool schemas and instructions
+  are loaded on every turn. Results are compact JSON text with no duplicate structured
+  copy. Diagnostics are grouped by code and carry their fix, so no follow-up call is
+  needed. A test pins these budgets.
+* **Translate first.** The instructions and descriptions tell assistants to call
+  `translate_project` first, then fix what it reports, rather than porting by hand.
+  They also say to keep the cu2sycl runtime: its default queue is an in-order
+  `sycl::queue` on `sycl::default_selector_v`, matching CUDA's default stream. The
+  device is chosen at run time with `ONEAPI_DEVICE_SELECTOR`.
+* **Nothing silently left over.** The translated text is scanned for CUDA that
+  cu2sycl does not handle: cuBLAS/cuFFT/cuRAND, thrust/CUB, textures, `__half`, and
+  leftover kernel syntax after a parse problem. Each hit is reported as
+  `UNTRANSLATED` with its line in the output file.
+* **Hand fixes are safe.** `translate_project` records what it wrote in
+  `out_dir/.cu2sycl-manifest.json`. A re-run does not overwrite a file that has
+  changed since then (or that it did not write) unless `overwrite=true` is passed.
 
 ## Install
 
@@ -136,21 +147,25 @@ the toolchain:
 ```
 
 `check_compile` passes the compiler relative paths for `sycl_source`, so they also
-work inside WSL. For `out_dir`, the output directory must be reachable from WSL
+work inside WSL. For `path`, the directory must be reachable from WSL
 (for example under `C:\`, which WSL mounts as `/mnt/c`) and contain the `include/`
 directory that `translate_project` writes by default.
 
 ## Safety
 
-* `translate_project` and `check_compile(out_dir=...)` refuse paths outside the
+* `translate_project` and `check_compile(path=...)` refuse paths outside the
   allowed roots. Paths are resolved first, so `..` and symlinks cannot escape.
 * `translate_project` refuses an output directory that is inside, equal to, or
-  contains the input directory, so it never overwrites the CUDA sources. Files in
-  an existing output directory are overwritten.
+  contains the input directory, so it never overwrites the CUDA sources. For a
+  single-file input, the output directory may not be the file's own directory. In
+  an existing output directory, it replaces only files it wrote itself and that have
+  not changed since.
 * `translate_cuda` works on the text it is given and never touches the file
   system; `filename` only selects the dialect (`.cu`, `.cuh`, C++ header).
 * `check_compile` runs the configured compiler with `-fsyntax-only`; it produces no
   binaries.
+* Relative paths resolve against the server's working directory. A refusal says so;
+  agents should pass absolute paths.
 
 ## Tests
 
@@ -158,8 +173,9 @@ directory that `translate_project` writes by default.
 python -m pytest -q
 ```
 
-The tests call each tool function directly (including a CUDA kernel round trip and
-the path-allowlist refusals). They also start the server in-process and as a stdio
+The tests call each tool function directly. They cover a CUDA kernel round trip,
+the path-allowlist refusals, overwrite protection and the leftover-CUDA scan, and
+`tests/test_budget.py` pins the token budgets. They also start the server in-process and as a stdio
 subprocess, and list and call its tools over MCP. `check_compile` is tested with a
 stand-in compiler. Compiling with a real SYCL compiler is not part of the test suite.
 
