@@ -14,7 +14,9 @@ COMPILER_ENV = "CU2SYCL_SYCLCXX"
 FLAGS_ENV = "CU2SYCL_SYCLCXX_FLAGS"
 TARGET_FLAGS = {
     "cpu": [],  # the default SPIR-V target, JIT-compiled for CPU/Intel GPU devices
-    "nvptx": ["-fsycl-targets=nvptx64-nvidia-cuda"],
+    # -nocudalib: a syntax check needs no libdevice, and without it DPC++ fails with
+    # "cannot find libdevice" when no CUDA toolkit is installed
+    "nvptx": ["-fsycl-targets=nvptx64-nvidia-cuda", "-nocudalib"],
 }
 MAX_LOG = 20000
 
