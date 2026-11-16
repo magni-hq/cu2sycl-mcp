@@ -1,19 +1,24 @@
 """Tool implementations. Thin wrappers over cu2sycl; no translation logic lives here.
 
-Every function returns plain JSON-serializable data and raises ``ValueError`` or
-``PermissionError`` subclasses of ``ToolError`` for bad input, so the MCP layer
-reports their message to the client as a tool error.
+Results are compact dicts meant to be sent to the model as JSON: they carry what an
+agent acts on (paths, diagnostics grouped by code with the fix, what is left to do)
+and leave out what it would only re-read (zero counts, repeated boilerplate).
+Bad input raises ``ToolError`` subclasses, whose message the client sees.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import re
 import shutil
 from pathlib import Path, PurePath
-from typing import Literal
 
 import cu2sycl
 from cu2sycl import Options, translate_sources
 from mcp.server.mcpserver.exceptions import ToolError
+
+from .catalog import DIAGNOSTICS
 
 
 class InvalidInput(ToolError, ValueError):
@@ -23,9 +28,6 @@ class InvalidInput(ToolError, ValueError):
 class PathRefused(ToolError, PermissionError):
     """A path outside the allowlist, or an output that would overlap the input."""
 
-WarpMode = Literal["faithful", "fast"]
-IndexType = Literal["faithful", "native"]
-SharedMode = Literal["group-local", "accessor"]
 
 # Same file sets as the cu2sycl CLI: CUDA sources are translated, C++ sources and
 # headers are analysed and rewritten too (they may contain device code).
@@ -35,84 +37,178 @@ CXX_EXTS = {".h", ".hpp", ".hh", ".cpp", ".cc", ".cxx", ".inl"}
 RUNTIME_DIR = Path(cu2sycl.__file__).resolve().parent / "runtime"
 RUNTIME_HEADER = RUNTIME_DIR / "cu2sycl" / "runtime.hpp"
 
-# What the generated code's queue is (checked against cu2sycl/runtime.hpp). Agents
-# that could not tell tended to delete the runtime and rewrite the queue setup.
-RUNTIME_NOTE = (
-    "Keep the cu2sycl runtime headers (include/cu2sycl/*.hpp) and the generated queue code; "
-    "they are part of the output, not scaffolding to replace. cu2sycl::default_queue() is a "
-    "sycl::queue on the device chosen by sycl::default_selector_v, created with "
-    "sycl::property::queue::in_order(), so commands run in submission order like CUDA's "
-    "default stream. Each cudaStream_t is another in-order sycl::queue on the same device "
-    "and context. Choose the device at run time with ONEAPI_DEVICE_SELECTOR (e.g. "
-    "ONEAPI_DEVICE_SELECTOR=opencl:cpu) instead of editing the code."
-)
+# What the generated code's queue is (checked against cu2sycl/runtime.hpp by a test).
+# Agents that could not tell deleted the runtime and rewrote the queue setup.
+RUNTIME_NOTE = ("Keep include/cu2sycl and the generated queue code: cu2sycl::default_queue() is an "
+                "in_order sycl::queue on sycl::default_selector_v (CUDA default stream semantics). "
+                "Pick the device with ONEAPI_DEVICE_SELECTOR, not by editing code.")
 
 ROOTS_ENV = "CU2SYCL_MCP_ROOTS"
+MANIFEST = ".cu2sycl-manifest.json"
 MAX_SOURCE_BYTES = 8 * 1024 * 1024
 MAX_PROJECT_FILES = 5000
 MAX_PROJECT_BYTES = 128 * 1024 * 1024
+MAX_SITES = 8          # occurrences listed per diagnostic code
+MAX_LISTED = 15        # other list fields
 
 
-def make_options(warp: str = "faithful", index_type: str = "faithful", shared: str = "group-local",
-                 plain_launch: bool = False, no_unroll: bool = False) -> Options:
-    if warp not in ("faithful", "fast"):
-        raise InvalidInput(f"warp must be 'faithful' or 'fast', not {warp!r}")
-    if index_type not in ("faithful", "native"):
-        raise InvalidInput(f"index_type must be 'faithful' or 'native', not {index_type!r}")
-    if shared not in ("group-local", "accessor"):
-        raise InvalidInput(f"shared must be 'group-local' or 'accessor', not {shared!r}")
-    return Options(index_type=index_type, warp=warp, shared=shared,
-                   eventless=not plain_launch, unroll=not no_unroll)
+# ---------------------------------------------------------------------------
+# options: the cu2sycl CLI's translation flags
+# ---------------------------------------------------------------------------
+
+CHOICE_FLAGS = {"--warp": ("faithful", "fast"), "--index-type": ("faithful", "native"),
+                "--shared": ("group-local", "accessor")}
+BOOL_FLAGS = ("--plain-launch", "--no-unroll")
+FLAGS_HELP = ("cu2sycl CLI flags: --warp=fast, --index-type=native, --shared=accessor, "
+              "--plain-launch, --no-unroll")
 
 
-def _diag_dict(d, root: Path | None = None) -> dict:
-    file = d.file
+def make_options(flags: list[str] | None = None) -> Options:
+    vals = {"--warp": "faithful", "--index-type": "faithful", "--shared": "group-local"}
+    bools = set()
+    toks = list(flags or [])
+    i = 0
+    while i < len(toks):
+        t = toks[i].strip()
+        name, eq, val = t.partition("=")
+        if name in CHOICE_FLAGS:
+            if not eq:
+                i += 1
+                val = toks[i].strip() if i < len(toks) else ""
+            if val not in CHOICE_FLAGS[name]:
+                raise InvalidInput(f"{name} must be one of {'|'.join(CHOICE_FLAGS[name])}, not {val!r}")
+            vals[name] = val
+        elif t in BOOL_FLAGS:
+            bools.add(t)
+        else:
+            raise InvalidInput(f"unknown flag {t!r}; valid: {FLAGS_HELP}")
+        i += 1
+    return Options(warp=vals["--warp"], index_type=vals["--index-type"], shared=vals["--shared"],
+                   eventless="--plain-launch" not in bools, unroll="--no-unroll" not in bools)
+
+
+# ---------------------------------------------------------------------------
+# untranslated CUDA left in the output
+# ---------------------------------------------------------------------------
+
+# cu2sycl rewrites every CUDA construct it supports, so any of these surviving in the
+# output (outside comments and strings) is something the agent still has to port.
+_LEFTOVER = re.compile(
+    r"\b(?:cu(?:blas|fft|rand|sparse|solver|dnn)[A-Z_]\w*|curand_\w+|nccl[A-Z]\w*"
+    r"|thrust::\w+|cub::\w+|tex(?:[123]D(?:Layered)?|1Dfetch|[123]DLod|CubemapLod?)\b|surf[123]D\w*"
+    r"|texture\s*<|__global__|__shared__|__constant__|__syncthreads\b"
+    r"|(?:threadIdx|blockIdx|blockDim|gridDim)\s*\.\s*[xyz]\b"
+    r"|__half2?\b|__float2half\w*|__half2float\b)|<<<")
+# cuda* runtime names are not scanned: cu2sycl reports unknown ones (UNSUPPORTED-API)
+# and user code often names its own helpers cudaCheck, cudaStatus, ...
+_INCLUDE = re.compile(r"^[ \t]*#[ \t]*include[ \t]*[<\"]((?:cuda|cublas|cufft|curand|cusparse|cusolver|"
+                      r"cudnn|nccl|thrust/|cub/|cooperative_groups/|texture_|surface_|helper_cuda)[^>\"]*)",
+                      re.M)
+_INCLUDE_LINE = re.compile(r"^[ \t]*#[ \t]*include\b[^\n]*", re.M)
+_BUILTINS = {"threadIdx", "blockIdx", "blockDim", "gridDim"}
+_COMMENT_OR_STRING = re.compile(r"//[^\n]*|/\*.*?\*/|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'", re.S)
+
+
+def _blank(m: re.Match) -> str:
+    return re.sub(r"[^\n]", " ", m.group(0))
+
+
+def leftovers(text: str) -> list[tuple[int, str]]:
+    """(line, name) of each distinct CUDA name still present in translated code."""
+    found: dict[str, int] = {}
+    for m in _INCLUDE.finditer(text):
+        found.setdefault(m.group(1), text.count("\n", 0, m.start()) + 1)
+    code = _INCLUDE_LINE.sub(_blank, _COMMENT_OR_STRING.sub(_blank, text))
+    for m in _LEFTOVER.finditer(code):
+        name = re.sub(r"\s+", "", m.group(0))
+        base = name.split(".")[0]
+        # host code may name its own dim3 variables blockDim/gridDim (cu2sycl leaves those)
+        if base in _BUILTINS and re.search(rf"\b(?:dim3|uint3|int|unsigned|size_t|auto)\s*[&*]?\s*{base}\b", code):
+            continue
+        found.setdefault(name, code.count("\n", 0, m.start()) + 1)
+    return sorted((ln, n) for n, ln in found.items())
+
+
+# ---------------------------------------------------------------------------
+# diagnostics, grouped by code with the fix
+# ---------------------------------------------------------------------------
+
+def _rel(file: str, root: Path | None) -> str:
     if root is not None and file:
         try:
-            file = Path(file).resolve().relative_to(root).as_posix()
+            return Path(file).resolve().relative_to(root).as_posix()
         except ValueError:
             pass
-    return {"level": d.level, "code": d.code, "file": file, "line": d.line, "message": d.message}
+    return file
 
 
-def _counts(diags: list[dict]) -> dict:
-    return {lvl: sum(1 for d in diags if d["level"] == lvl) for lvl in ("error", "warning", "note")}
+def collect(diags, texts: dict[str, str], root: Path | None) -> list[tuple[str, str, str, int, str]]:
+    """(level, code, file, line, message) for cu2sycl's diagnostics plus leftover CUDA.
+
+    ``texts`` maps the output file label to its translated text: these line numbers
+    refer to the output, while cu2sycl's own diagnostics refer to the input."""
+    items = [(d.level, d.code, _rel(d.file, root), d.line, d.message) for d in diags.items]
+    for label, text in texts.items():
+        for line, name in leftovers(text):
+            items.append(("warning", "UNTRANSLATED", label, line, name))
+    return items
 
 
-def _needed_headers(text: str) -> list[str]:
-    hdrs = []
-    for name in ("runtime.hpp", "cucomplex.hpp", "fp8.hpp"):
-        if f'"cu2sycl/{name}"' in text or f"<cu2sycl/{name}>" in text:
-            hdrs.append(str(RUNTIME_DIR / "cu2sycl" / name))
-    return hdrs
+def group(items, include_notes: bool = False) -> tuple[list[dict], int]:
+    """Diagnostics grouped by code, errors first; returns (groups, hidden note count)."""
+    rank = {"error": 0, "warning": 1, "note": 2}
+    by_code: dict[str, list] = {}
+    hidden = 0
+    for it in items:
+        if it[0] == "note" and not include_notes:
+            hidden += 1
+            continue
+        by_code.setdefault(it[1], []).append(it)
+    groups = []
+    for code, its in sorted(by_code.items(), key=lambda kv: (rank.get(kv[1][0][0], 3), kv[0])):
+        sites = [f"{f}:{ln}: {msg}" if ln else f"{f}: {msg}" for _, _, f, ln, msg in its[:MAX_SITES]]
+        if len(its) > MAX_SITES:
+            sites.append(f"+{len(its) - MAX_SITES} more")
+        g = {"code": code, "level": its[0][0], "n": len(its), "at": sites}
+        if code in DIAGNOSTICS:
+            g["fix"] = DIAGNOSTICS[code]["fix"]
+        groups.append(g)
+    return groups, hidden
+
+
+def _summary(groups: list[dict], hidden: int) -> dict:
+    out: dict = {}
+    for lvl in ("error", "warning"):
+        n = sum(g["n"] for g in groups if g["level"] == lvl)
+        if n:
+            out[lvl + "s"] = n
+    if groups:
+        out["diagnostics"] = groups
+    if hidden:
+        out["notes_hidden"] = hidden
+    return out
+
+
+def dumps(result: dict) -> str:
+    return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
 
 
 # ---------------------------------------------------------------------------
 # translate_cuda
 # ---------------------------------------------------------------------------
 
-def translate_cuda(source: str, filename: str = "kernel.cu", warp: str = "faithful",
-                   index_type: str = "faithful", shared: str = "group-local",
-                   plain_launch: bool = False, no_unroll: bool = False) -> dict:
+def translate_cuda(source: str, filename: str = "kernel.cu", flags: list[str] | None = None) -> str:
+    """JSON summary line, a blank line, then the SYCL source verbatim."""
     if len(source.encode("utf-8", errors="surrogateescape")) > MAX_SOURCE_BYTES:
         raise InvalidInput(f"source is larger than {MAX_SOURCE_BYTES} bytes; use translate_project")
     # The name only selects the dialect (.cu vs .cuh vs C++) and labels diagnostics;
     # it is never used to touch the filesystem.
     name = PurePath(filename.replace("\\", "/")).name or "kernel.cu"
-    opts = make_options(warp, index_type, shared, plain_launch, no_unroll)
-    results, diags = translate_sources({name: source}, opts)
+    results, diags = translate_sources({name: source}, make_options(flags))
     r = results[0]
-    dl = [_diag_dict(d) for d in diags.items]
-    return {
-        "output_filename": r.out_path.name,
-        "sycl_source": r.text,
-        "diagnostics": dl,
-        "counts": _counts(dl),
-        "runtime_include_dir": str(RUNTIME_DIR),
-        "runtime_headers": _needed_headers(r.text),
-        "compile_hint": f'icpx -fsycl -I "{RUNTIME_DIR}" {r.out_path.name}',
-        "runtime_note": RUNTIME_NOTE,
-    }
+    groups, hidden = group(collect(diags, {r.out_path.name: r.text}, None))
+    head = {"output": r.out_path.name, "include": f"-I {RUNTIME_DIR}", **_summary(groups, hidden)}
+    return dumps(head) + "\n\n" + r.text
 
 
 # ---------------------------------------------------------------------------
@@ -138,20 +234,41 @@ def _within(p: Path, root: Path) -> bool:
 
 def check_allowed(path: str | os.PathLike, what: str) -> Path:
     p = Path(path).expanduser()
-    if not p.is_absolute():
-        p = Path.cwd() / p
-    p = p.resolve()
+    rel = not p.is_absolute()
+    p = (Path.cwd() / p if rel else p).resolve()
     roots = allowed_roots()
     if not any(_within(p, r) for r in roots):
-        raise PathRefused(
-            f"{what} '{p}' is outside the allowed directories ({', '.join(map(str, roots))}). "
-            f"Set {ROOTS_ENV} to permit other locations.")
+        hint = f" (relative paths resolve against the server's directory {Path.cwd()}; pass an absolute path)" \
+            if rel else ""
+        raise PathRefused(f"{what} {p} is outside the allowed directories "
+                          f"{os.pathsep.join(map(str, roots))}{hint}. Set {ROOTS_ENV} to allow more.")
     return p
 
 
 # ---------------------------------------------------------------------------
 # translate_project
 # ---------------------------------------------------------------------------
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="surrogateescape")).hexdigest()
+
+
+def _file_sha(p: Path) -> str | None:
+    try:
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+    except FileNotFoundError:
+        return None
+
+
+def _source_files(src: Path) -> tuple[list[Path], list[str]]:
+    files, others = [], []
+    for x in sorted(src.rglob("*")):
+        rel = x.relative_to(src)
+        if not x.is_file() or any(part.startswith(".") for part in rel.parts):
+            continue
+        (files if x.suffix.lower() in CUDA_EXTS | CXX_EXTS else others).append(x)
+    return files, [o.relative_to(src).as_posix() for o in others]
+
 
 def translate_project(*args, **kwargs) -> dict:
     try:
@@ -162,65 +279,78 @@ def translate_project(*args, **kwargs) -> dict:
         raise ToolError(f"file system error: {e}") from e
 
 
-def _translate_project(path: str, out_dir: str, warp: str = "faithful", index_type: str = "faithful",
-                      shared: str = "group-local", plain_launch: bool = False,
-                      no_unroll: bool = False, include_runtime: bool = True,
-                      include_notes: bool = False) -> dict:
+def _translate_project(path: str, out_dir: str, flags: list[str] | None = None,
+                       overwrite: bool = False, include_notes: bool = False) -> dict:
     src = check_allowed(path, "input path")
     out = check_allowed(out_dir, "output directory")
-    if not src.is_dir():
-        raise InvalidInput(f"input path '{src}' is not a directory")
-    if _within(out, src) or _within(src, out):
-        raise PathRefused(
-            f"output directory '{out}' overlaps the input directory '{src}'; "
-            "choose an output directory outside the input tree so sources are never overwritten")
+    if src.is_file():
+        if src.suffix.lower() not in CUDA_EXTS | CXX_EXTS:
+            raise InvalidInput(f"{src} is not a CUDA/C++ source (.cu .cuh .h .hpp .cpp ...)")
+        root, files, others = src.parent, [src], []
+        if out == root:
+            raise PathRefused(f"output directory {out} is the input file's directory; choose another")
+    elif src.is_dir():
+        root = src
+        if _within(out, src) or _within(src, out):
+            raise PathRefused(f"output directory {out} overlaps the input directory {src}; "
+                              "choose one outside the input tree so sources are never overwritten")
+        files, others = _source_files(src)
+        if not files:
+            raise InvalidInput(f"no CUDA/C++ sources (.cu .cuh .h .hpp .cpp ...) under {src}")
+    else:
+        raise InvalidInput(f"input path {src} does not exist")
     if out.exists() and not out.is_dir():
-        raise InvalidInput(f"output path '{out}' exists and is not a directory")
-    opts = make_options(warp, index_type, shared, plain_launch, no_unroll)
-
-    files = sorted(x for x in src.rglob("*")
-                   if x.is_file() and x.suffix.lower() in CUDA_EXTS | CXX_EXTS
-                   and not any(part.startswith(".") for part in x.relative_to(src).parts))
-    if not files:
-        raise InvalidInput(f"no CUDA/C++ sources (.cu .cuh .h .hpp .cpp ...) found under '{src}'")
+        raise InvalidInput(f"output path {out} exists and is not a directory")
     if len(files) > MAX_PROJECT_FILES:
         raise InvalidInput(f"{len(files)} files found; the limit is {MAX_PROJECT_FILES}")
     total = sum(f.stat().st_size for f in files)
     if total > MAX_PROJECT_BYTES:
         raise InvalidInput(f"project is {total} bytes; the limit is {MAX_PROJECT_BYTES}")
+    opts = make_options(flags)
 
     sources = {str(f): f.read_text(encoding="utf-8-sig", errors="surrogateescape") for f in files}
     results, diags = translate_sources(sources, opts)
-    all_diags = [_diag_dict(d, src) for d in diags.items]
 
-    summary = []
+    manifest_path = out / MANIFEST
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))["files"]
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
+        manifest = {}
+    written, kept, texts = {}, [], {}
     for r in results:
-        rel_in = Path(r.path).resolve().relative_to(src)
-        rel_out = rel_in.with_name(r.out_path.name)
+        rel_in = Path(r.path).resolve().relative_to(root)
+        rel_out = rel_in.with_name(r.out_path.name).as_posix()
+        texts[rel_out] = r.text
         dst = out / rel_out
+        cur = _file_sha(dst)
+        new = _sha(r.text)
+        # never clobber a file this tool did not write as-is (hand edits, unrelated files)
+        if cur is not None and cur != new and cur != manifest.get(rel_out) and not overwrite:
+            kept.append(rel_out)
+            continue
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_text(r.text, encoding="utf-8", errors="surrogateescape", newline="")
-        fd = [d for d in all_diags if d["file"] == rel_in.as_posix()]
-        summary.append({"input": rel_in.as_posix(), "output": rel_out.as_posix(),
-                        "lines": r.text.count("\n") + 1, **_counts(fd)})
-    if include_runtime:
-        shutil.copytree(RUNTIME_DIR, out / "include", dirs_exist_ok=True,
-                        ignore=shutil.ignore_patterns("__pycache__"))
+        manifest[rel_out] = new
+        written[rel_in.as_posix()] = rel_out
+    shutil.copytree(RUNTIME_DIR, out / "include", dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    out.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(json.dumps({"files": manifest}, indent=0), encoding="utf-8")
 
-    return {
-        "input_dir": str(src),
-        "out_dir": str(out),
-        "files": summary,
-        "diagnostics": [d for d in all_diags if include_notes or d["level"] != "note"],
-        "counts": _counts(all_diags),
-        "runtime_include_dir": str(out / "include") if include_runtime else str(RUNTIME_DIR),
-        "compile_hint": f'icpx -fsycl -I "{out / "include"}" <file>.cpp'
-                        if include_runtime else f'icpx -fsycl -I "{RUNTIME_DIR}" <file>.cpp',
-        "runtime_note": RUNTIME_NOTE,
-        "next_steps": (
-            "Review the files with warnings or errors first (explain_diagnostic gives the fix for "
-            "each code), fix the CUDA source and re-run translate_project, or edit the SYCL output "
-            "in place. Then compile with the include directory above (check_compile can do a "
-            "syntax check) and run the program's own tests."
-        ),
-    }
+    groups, hidden = group(collect(diags, texts, root), include_notes)
+    result: dict = {"out_dir": str(out), "files": written}
+    result.update(_summary(groups, hidden))
+    if kept:
+        result["not_overwritten"] = kept
+        result["not_overwritten_why"] = "changed since cu2sycl wrote them; pass overwrite=true to replace"
+    if others:
+        # build files to port, and data files the program may read at run time
+        result["not_translated"] = others[:MAX_LISTED] + ([f"+{len(others) - MAX_LISTED} more"]
+                                                          if len(others) > MAX_LISTED else [])
+    result["runtime"] = RUNTIME_NOTE
+    build = any(Path(o).name.lower() in ("makefile", "cmakelists.txt") or o.endswith((".mk", ".cmake"))
+                for o in others)
+    result["next"] = ("Fix each diagnostic (see fix). " if groups else "") + \
+        ("Port the build files to icpx -fsycl. " if build else "") + \
+        f"Compile with -I {out / 'include'} and run the program's tests."
+    return result

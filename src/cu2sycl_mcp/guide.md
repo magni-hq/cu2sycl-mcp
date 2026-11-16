@@ -1,73 +1,38 @@
-# Porting a CUDA project to SYCL with cu2sycl
+# Porting CUDA to SYCL with cu2sycl
 
-**Default workflow: call `translate_project` first, then review and fix its output.**
-Do not start by porting files by hand. Run the translator on the whole CUDA source
-directory, then spend your effort on the diagnostics and on testing. This is faster
-than a manual port, and it gets cross-file details right that are easy to miss by
-hand.
+1. **Translate first.** Call `translate_project(path, out_dir)` on the whole CUDA
+   source directory (or one `.cu` file) before changing anything by hand. Its
+   cross-file analysis threads `threadIdx`, `__shared__` and `__constant__` through
+   helpers in other files; a manual or file-by-file port gets this wrong.
+2. **Fix the diagnostics.** Each code in the result comes with its `fix`. `errors`
+   cannot be expressed in SYCL as written; `warnings` need review. `UNTRANSLATED`
+   lists CUDA names still in the output. Edit the SYCL output, or fix the CUDA source
+   and translate again. A re-run never overwrites files you edited unless you pass
+   `overwrite=true`.
+3. **Keep the runtime.** `include/cu2sycl/*.hpp` and the generated
+   `cu2sycl::default_queue()`/`cu2sycl::launch` code are part of the port.
+   `default_queue()` is an `in_order` `sycl::queue` on `sycl::default_selector_v`,
+   with CUDA default stream semantics. Each stream is another in-order queue on the
+   same device. Pick the device with `ONEAPI_DEVICE_SELECTOR` (e.g. `opencl:cpu`,
+   `cuda:gpu`).
+4. **Build and test.** Port the build files the result lists as `not_translated`.
+   Then run `icpx -fsycl -I <out_dir>/include *.cpp`, or
+   `clang++ -fsycl -fsycl-targets=nvptx64-nvidia-cuda` for NVIDIA.
+   `check_compile(path=out_dir)` runs a syntax check if a compiler is installed.
+   Finally, run the program's own tests.
 
-cu2sycl translates CUDA C++ (runtime API) into standard SYCL 2020. The output keeps
-the original formatting and comments and needs only the small header-only runtime
-`cu2sycl/runtime.hpp`.
+**Not supported** (port by hand): textures/surfaces, dynamic parallelism,
+grid-wide cooperative groups, cuBLAS/cuFFT/cuRAND/thrust/CUB (use oneMKL/oneDPL),
+inline PTX, the driver API, `__half` arithmetic, CUDA graphs.
 
-## 1. Translate the whole tree, first
+**Approximated:**
+- Warp masks are taken as full (PARTIAL-MASK).
+- `__activemask()` is taken as the full warp.
+- `__CUDA_ARCH__` checks become device-only.
 
-Call `translate_project(path=<cuda source dir>, out_dir=<new dir>)` before anything
-else. Use it for every multi-file port. Don't translate file by file: cross-file
-analysis is what threads `threadIdx`, `__shared__` and `__constant__` state through
-helper functions defined in other files and headers.
-
-`.cu` becomes `.cpp`, `.cuh` becomes `.hpp`, other headers keep their names, and
-`include/cu2sycl/*.hpp` is written next to them. The output directory must not
-overlap the input directory. The result lists every file with its warning and
-error counts, then the diagnostics, the `-I` include directory, and next steps.
-
-Use `translate_cuda` only for a single self-contained snippet.
-
-Defaults are CUDA-faithful. Switches:
-- `warp="fast"`: raw SYCL sub-group shuffles (drop CUDA's out-of-range semantics).
-- `index_type="native"`: `size_t` thread indices instead of 32-bit unsigned.
-- `shared="accessor"`: portable `local_accessor` instead of DPC++ `group_local_memory`.
-- `plain_launch=True`: plain `q.parallel_for`/`q.memcpy` instead of `cu2sycl::launch`.
-- `no_unroll=True`: no added `#pragma unroll`.
-
-## 2. Keep the runtime header and its queue
-
-`include/cu2sycl/runtime.hpp` is part of the translation. Keep it, along with the
-generated `cu2sycl::default_queue()` / `cu2sycl::launch` code. Don't replace them
-with your own queue setup. What it creates:
-
-- `cu2sycl::default_queue()` is a `sycl::queue` on the device picked by
-  `sycl::default_selector_v`, created with `sycl::property::queue::in_order()`.
-  Commands run in submission order, like CUDA's default stream.
-- Each `cudaStream_t` becomes another in-order `sycl::queue` on the same device and
-  context. `cudaDeviceSynchronize` waits for all of them.
-- To run on a different device, set `ONEAPI_DEVICE_SELECTOR` at run time (for
-  example `ONEAPI_DEVICE_SELECTOR=opencl:cpu` or `cuda:gpu`). Don't edit the code.
-
-## 3. Work through the diagnostics
-
-Errors mean the construct cannot be expressed in SYCL; warnings mean review is
-needed; notes are informational. Call `explain_diagnostic(code)` for each distinct
-code. The output also carries the diagnostics as inline `// cu2sycl:` comments at
-the affected lines. Fixing the CUDA source and re-running `translate_project` keeps
-the port regenerable. Small, local fixes can be made in the SYCL output directly.
-
-`UNKNOWN-KERNEL` usually means a file is missing from the translated tree.
-
-Call `list_supported_features` to see what cu2sycl cannot translate: textures and
-surfaces, dynamic parallelism, grid-wide cooperative groups, cuBLAS, cuFFT, cuRAND,
-thrust and CUB, inline PTX, the driver API, `__half` arithmetic. Code that uses
-these needs rewriting, either in the CUDA source before translating or in the
-output (for example cuBLAS → oneMKL, thrust → oneDPL).
-
-## 4. Compile and run
-
-```
-icpx -fsycl -I <out_dir>/include <out_dir>/*.cpp -o app                    # CPU / Intel GPU
-clang++ -fsycl -fsycl-targets=nvptx64-nvidia-cuda -I <out_dir>/include ...  # NVIDIA via DPC++
-```
-
-`check_compile(out_dir=...)` runs a syntax check if a SYCL compiler is installed
-(`icpx` on PATH, or `CU2SYCL_SYCLCXX`). Then run the program's own tests and
-compare the results with the CUDA build.
+**Flags** (defaults are CUDA-exact):
+- `--warp=fast`: raw sub-group shuffles.
+- `--index-type=native`: `size_t` indices.
+- `--shared=accessor`: portable `local_accessor` instead of the DPC++ `group_local_memory` extension.
+- `--plain-launch`: plain `q.parallel_for`.
+- `--no-unroll`: no added `#pragma unroll`.

@@ -1,11 +1,11 @@
-"""Static knowledge about cu2sycl: diagnostic codes and the supported CUDA feature set.
+"""cu2sycl diagnostic codes: what each means and how to fix it.
 
-The codes and their wording follow the diagnostics emitted by cu2sycl
-(``cu2sycl/analysis.py`` and ``cu2sycl/translate.py``).
+The codes follow the diagnostics emitted by cu2sycl (``cu2sycl/analysis.py`` and
+``cu2sycl/translate.py``), plus UNTRANSLATED, which cu2sycl-mcp adds. Results carry
+the ``fix`` text next to each code; ``meaning`` documents the code for maintainers.
 """
 from __future__ import annotations
 
-import re
 
 DIAGNOSTICS: dict[str, dict[str, str]] = {
     "SHM-GROUPLOCAL": {
@@ -132,6 +132,16 @@ DIAGNOSTICS: dict[str, dict[str, str]] = {
                "kernel<<<grid, block, bytes>>>(...). Verify the CUDA program does this too; a missing size "
                "is also a bug in CUDA.",
     },
+    "UNTRANSLATED": {
+        "level": "warning",
+        "meaning": "A CUDA name (runtime or library API, texture, __half, kernel syntax) is still in "
+                   "the output: cu2sycl does not support it or could not parse the code around it. "
+                   "Reported by cu2sycl-mcp, which scans the translated text.",
+        "fix": "Lines are in the output file. Port by hand: cuBLAS/cuFFT/cuRAND -> oneMKL, thrust/CUB "
+               "-> oneDPL or SYCL group algorithms, textures -> plain loads, __half -> sycl::half. "
+               "Leftover __global__/threadIdx/<<< means cu2sycl could not parse that code (simplify "
+               "it and re-translate) or it sits in an inactive #if branch (ignore).",
+    },
     "CUDA-ARCH": {
         "level": "warning",
         "meaning": "A preprocessor condition compares __CUDA_ARCH__ with a version number. SYCL has no "
@@ -141,70 +151,3 @@ DIAGNOSTICS: dict[str, dict[str, str]] = {
                "fallback branch matters, select it with your own macro.",
     },
 }
-
-LEVELS = {
-    "note": "Informational: the translation is complete and correct; the note explains a choice.",
-    "warning": "The output compiles in most cases but needs review, or a construct was approximated.",
-    "error": "The construct cannot be expressed in SYCL; the output will not compile or run correctly "
-             "until the CUDA source is restructured.",
-}
-
-FEATURES: dict[str, object] = {
-    "supported": [
-        "__global__/__device__/__host__ functions, templates, lambdas, functors, classes with device methods",
-        "Kernel launches <<<grid, block, shmem, stream>>> (1-D/2-D/3-D, inferred smallest nd_range)",
-        "threadIdx/blockIdx/blockDim/gridDim/warpSize, global-id idiom recognition",
-        "Implicit state threading through device-function call chains, across files and headers",
-        "__shared__ arrays (static and extern/dynamic, aliased, volatile), __constant__ and __device__ globals",
-        "__syncthreads, __syncthreads_count/and/or, __threadfence variants",
-        "Warp shuffles (exact out-of-range and width semantics), ballot, vote, reduce intrinsics",
-        "cooperative_groups thread_block, thread_block_tile, tiled_partition, reduce, coalesced_threads",
-        "Atomics (atomicAdd/Sub/Min/Max/And/Or/Xor/Exch/CAS/Inc/Dec) on global and shared memory",
-        "Math functions mapped to SYCL builtins when types are proven; CUDA vector types and dim3",
-        "Runtime API: cudaMalloc/Free/Memcpy/Memset (incl. Async, 2-D, ToSymbol/FromSymbol), "
-        "cudaMallocHost/Managed, streams, events and elapsed time, device properties, error checking",
-        "cuComplex.h (cu2sycl/cucomplex.hpp) and cuda_fp8.h conversions (cu2sycl/fp8.hpp)",
-        "Preprocessor: #if 0 regions, __CUDA_ARCH__, macros containing CUDA constructs",
-    ],
-    "unsupported": [
-        "Textures and surfaces",
-        "Dynamic parallelism (kernel launches from device code)",
-        "Grid-wide cooperative groups (grid_group, this_grid().sync(), multi-grid)",
-        "CUDA libraries: cuBLAS, cuFFT, cuRAND, cuSPARSE, thrust, CUB, NCCL",
-        "Inline PTX (asm volatile)",
-        "The CUDA driver API (cu* functions, modules, contexts)",
-        "__half / half arithmetic and fp8 arithmetic (fp8 conversions are supported)",
-        "__constant__ variable templates",
-        "CUDA graphs",
-    ],
-    "approximated": [
-        "Warp masks are assumed to be full; a partial mask produces a PARTIAL-MASK warning",
-        "__activemask() is assumed to be the full warp",
-        "__CUDA_ARCH__ version comparisons become device-only checks",
-        "Overloaded device functions share implicit parameters by name (no full C++ semantic analysis)",
-    ],
-    "options": {
-        "warp": "faithful (default): CUDA-exact shuffle semantics; fast: raw SYCL sub-group operations",
-        "index_type": "faithful (default): 32-bit unsigned thread indices like CUDA; native: size_t",
-        "shared": "group-local (default): group_local_memory (DPC++ extension); accessor: portable "
-                  "SYCL 2020 local_accessor hoisted to the launch",
-        "plain_launch": "emit q.parallel_for/q.submit/q.memcpy instead of the event-free cu2sycl::launch wrappers",
-        "no_unroll": "do not add '#pragma unroll' to constant loops over per-thread arrays",
-    },
-    "compilers": "Output targets SYCL 2020 compilers: Intel oneAPI icpx and open-source DPC++ clang++ "
-                 "(-fsycl), on CPU, Intel GPU and NVIDIA (nvptx64) targets.",
-}
-
-
-def explain(code: str) -> dict:
-    # accept "[PARTIAL-MASK]", "partial_mask", "partial mask" ...
-    key = re.sub(r"[\s_]+", "-", code.strip().strip("[]").strip()).upper()
-    if key in DIAGNOSTICS:
-        d = DIAGNOSTICS[key]
-        return {"code": key, "known": True, **d, "level_meaning": LEVELS[d["level"]]}
-    return {
-        "code": key,
-        "known": False,
-        "message": f"'{code}' is not a cu2sycl diagnostic code.",
-        "known_codes": sorted(DIAGNOSTICS),
-    }
