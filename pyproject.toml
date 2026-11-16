@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cu2sycl-mcp"
+version = "0.1.0"
+description = "MCP server exposing the cu2sycl CUDA to SYCL 2020 translator to AI assistants"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Ahamed Mohamed Wajibu" }]
+dependencies = [
+    "mcp>=2,<3",
+    # cu2sycl is not on PyPI; install it first from its repository:
+    #   pip install "cu2sycl @ git+https://github.com/amw720386/cuda-to-sycl.git"
+    "cu2sycl>=0.1",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.scripts]
+cu2sycl-mcp = "cu2sycl_mcp.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+cu2sycl_mcp = ["guide.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
