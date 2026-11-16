@@ -118,6 +118,22 @@ separate several roots with `;`.
 | `CU2SYCL_SYCLCXX` | SYCL compiler for `check_compile`: a path such as `/opt/dpcpp/bin/clang++`, or a command such as `wsl /home/me/dpcpp/bin/clang++`. Default: `icpx` on `PATH`. |
 | `CU2SYCL_SYCLCXX_FLAGS` | Extra flags for `check_compile`. |
 
+`check_compile(target="nvptx")` adds `-nocudalib`, so the NVIDIA syntax check works
+without a CUDA toolkit (libdevice).
+
+On Windows with DPC++ installed inside WSL, name the distribution in
+`CU2SYCL_SYCLCXX`. Otherwise `wsl` uses the default distribution, which may not have
+the toolchain:
+
+```json
+"env": { "CU2SYCL_SYCLCXX": "wsl -d Ubuntu-24.04 /home/<user>/toolchains/dpcpp-v7.2.0/bin/clang++" }
+```
+
+`check_compile` passes the compiler relative paths for `sycl_source`, so they also
+work inside WSL. For `out_dir`, the output directory must be reachable from WSL
+(for example under `C:\`, which WSL mounts as `/mnt/c`) and contain the `include/`
+directory that `translate_project` writes by default.
+
 ## Safety
 
 * `translate_project` and `check_compile(out_dir=...)` refuse paths outside the
