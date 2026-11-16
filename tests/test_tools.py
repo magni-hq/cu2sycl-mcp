@@ -187,6 +187,12 @@ def test_explain_every_code(code):
     assert r["level"] in ("note", "warning", "error")
 
 
+@pytest.mark.parametrize("spelling", ["UNKNOWN-KERNEL", "unknown_kernel", " Unknown Kernel ", "[UNKNOWN-KERNEL]"])
+def test_explain_spellings(spelling):
+    r = server.explain_diagnostic(spelling)
+    assert r["known"] and r["code"] == "UNKNOWN-KERNEL" and "translate_project" in r["fix"]
+
+
 def test_explain_unknown_code():
     r = server.explain_diagnostic("NOPE")
     assert not r["known"] and "PARTIAL-MASK" in r["known_codes"]
@@ -199,8 +205,14 @@ def test_catalog_covers_cu2sycl_codes():
     import cu2sycl
     src = Path(cu2sycl.__file__).parent
     text = "".join(p.read_text(encoding="utf-8") for p in src.glob("*.py"))
-    emitted = set(re.findall(r"\.(?:note|warn|error)\([^\"]*?\"([A-Z0-9-]+)\"", text))
-    assert emitted, "no diagnostic codes found in cu2sycl sources"
+    # the code is the first all-caps string literal of each diags.note/warn/error call,
+    # which may span several lines
+    found = re.findall(r"diags\.(?:note|warn|error)\([^\"]{0,200}?\"([A-Z][A-Z0-9]+(?:-[A-Z0-9]+)*)\"",
+                       text, re.S)
+    calls = len(re.findall(r"diags\.(?:note|warn|error)\(", text))
+    assert len(found) == calls, f"a diagnostic call without a recognisable code ({len(found)} of {calls})"
+    emitted = set(found)
+    assert "UNKNOWN-KERNEL" in emitted
     assert emitted <= set(catalog.DIAGNOSTICS), emitted - set(catalog.DIAGNOSTICS)
 
 
@@ -236,6 +248,9 @@ inc = sys.argv[sys.argv.index("-I") + 1]
 assert Path(inc, "cu2sycl", "runtime.hpp").is_file(), inc
 assert "-fsycl" in sys.argv
 text = Path(src).read_text()
+nvptx = "-fsycl-targets=nvptx64-nvidia-cuda" in sys.argv
+assert nvptx == ("NVPTX" in text or "BROKEN" in text), sys.argv
+assert nvptx == ("-nocudalib" in sys.argv), sys.argv
 if "BROKEN" in text:
     print(f"{src}:1:1: error: broken", file=sys.stderr)
     sys.exit(1)
@@ -253,6 +268,7 @@ def fake_cc(tmp_path, monkeypatch):
 def test_check_compile_source(fake_cc):
     ok = server.check_compile(sycl_source=server.translate_cuda(SAXPY)["sycl_source"])
     assert ok["available"] and ok["ok"] and ok["files"][0]["returncode"] == 0
+    assert server.check_compile(sycl_source="// NVPTX", target="nvptx")["ok"]
     bad = server.check_compile(sycl_source="BROKEN", target="nvptx")
     assert bad["ok"] is False and "error: broken" in bad["files"][0]["output"]
 

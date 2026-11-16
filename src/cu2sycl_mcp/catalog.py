@@ -5,6 +5,8 @@ The codes and their wording follow the diagnostics emitted by cu2sycl
 """
 from __future__ import annotations
 
+import re
+
 DIAGNOSTICS: dict[str, dict[str, str]] = {
     "SHM-GROUPLOCAL": {
         "level": "note",
@@ -195,7 +197,8 @@ FEATURES: dict[str, object] = {
 
 
 def explain(code: str) -> dict:
-    key = code.strip().upper().strip("[]")
+    # accept "[PARTIAL-MASK]", "partial_mask", "partial mask" ...
+    key = re.sub(r"[\s_]+", "-", code.strip().strip("[]").strip()).upper()
     if key in DIAGNOSTICS:
         d = DIAGNOSTICS[key]
         return {"code": key, "known": True, **d, "level_meaning": LEVELS[d["level"]]}
