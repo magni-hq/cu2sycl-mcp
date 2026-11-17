@@ -137,8 +137,9 @@ DIAGNOSTICS: dict[str, dict[str, str]] = {
         "meaning": "A CUDA name (runtime or library API, texture, __half, kernel syntax) is still in "
                    "the output: cu2sycl does not support it or could not parse the code around it. "
                    "Reported by cu2sycl-mcp, which scans the translated text.",
-        "fix": "Lines are in the output file. Port by hand: cuBLAS/cuFFT/cuRAND -> oneMKL, thrust/CUB "
-               "-> oneDPL or SYCL group algorithms, textures -> plain loads, __half -> sycl::half. "
+        "fix": "Lines are in the output file. Port by hand: cuFFT/cuRAND/cuSPARSE and cuBLAS beyond "
+               "the include/cu2sycl shim -> oneMKL, thrust -> oneDPL, CUB beyond the shim -> SYCL "
+               "group algorithms, textures -> plain loads. "
                "Leftover __global__/threadIdx/<<< means cu2sycl could not parse that code (simplify "
                "it and re-translate) or it sits in an inactive #if branch (ignore).",
     },
@@ -149,5 +150,40 @@ DIAGNOSTICS: dict[str, dict[str, str]] = {
                    "defined(__SYCL_DEVICE_ONLY__): the device branch is always taken.",
         "fix": "Check that the device branch is correct for every target you build for. If the "
                "fallback branch matters, select it with your own macro.",
+    },
+    "VERSION-GUARD": {
+        "level": "warning",
+        "meaning": "A preprocessor condition tests CUDA_VERSION/CUDART_VERSION/__CUDACC_VER_*__, which "
+                   "the SYCL build does not define, so the pre-version branch is kept.",
+        "fix": "Check the kept branch: if it uses old CUDA-only builtins (e.g. __shfl without _sync), "
+               "edit the CUDA source to use the newer branch and translate again.",
+    },
+    "ID-RANGE-INT": {
+        "level": "warning",
+        "meaning": "A launch may have more than INT_MAX work-items; DPC++ assumes global ids fit in an "
+                   "int and aborts such a launch at run time.",
+        "fix": "Build with -fno-sycl-id-queries-fit-in-int if the launch really is that large.",
+    },
+    "LAUNCH-WRAPPER": {
+        "level": "warning",
+        "meaning": "A host function that launches a kernel passed to it (a launch wrapper) could not be "
+                   "inlined at a call site, so that launch is not translated.",
+        "fix": "Call the kernel directly with <<<...>>> at that site, or make the kernel argument a "
+               "known __global__ function, then translate again.",
+    },
+    "FNPTR-RUNTIME": {
+        "level": "error",
+        "meaning": "Device code calls through a function pointer whose value is only known at run time; "
+                   "SYCL device code cannot call through function pointers.",
+        "fix": "Make the function a template parameter, a constexpr table, or a switch over an enum, "
+               "then translate again.",
+    },
+    "FNPTR-UNTYPED": {
+        "level": "warning",
+        "meaning": "The address of a device function that needs implicit parameters (nd_item, local "
+                   "memory) is taken through a pointer type cu2sycl cannot see, so calls through it do "
+                   "not pass them.",
+        "fix": "Declare the pointer with a typedef/using of the function type, or call the function "
+               "directly, then translate again.",
     },
 }

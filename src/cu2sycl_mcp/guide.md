@@ -22,8 +22,10 @@
    Finally, run the program's own tests.
 
 **Not supported** (port by hand): textures/surfaces, dynamic parallelism,
-grid-wide cooperative groups, cuBLAS/cuFFT/cuRAND/thrust/CUB (use oneMKL/oneDPL),
-inline PTX, the driver API, `__half` arithmetic, CUDA graphs.
+grid-wide cooperative groups, cuFFT/cuRAND/cuSPARSE/thrust (use oneMKL/oneDPL),
+inline PTX, the driver API, CUDA graphs. cuBLAS (handles, GEMM family), CUB
+(block scan/reduce/load/store, device reduce/scan/sort) and `__half`/bf16 are
+covered by shims in `include/cu2sycl`; `UNTRANSLATED` lists what they miss.
 
 **Approximated:**
 - Warp masks are taken as full (PARTIAL-MASK).
