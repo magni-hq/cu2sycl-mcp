@@ -1,6 +1,7 @@
 """Optional syntax/semantic check of SYCL output with a locally installed SYCL compiler."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -10,7 +11,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from .core import RUNTIME_DIR, InvalidInput, check_allowed
+from .core import MANIFEST, RUNTIME_DIR, InvalidInput, check_allowed
 
 COMPILER_ENV = "CU2SYCL_SYCLCXX"
 FLAGS_ENV = "CU2SYCL_SYCLCXX_FLAGS"
@@ -65,6 +66,16 @@ def _run(cmd: list[str], cwd: Path) -> dict | None:
     return {"errors": max(n, 1), "first": first}
 
 
+def _manifest_units(out_dir: Path) -> list[Path]:
+    """The compilation units translate_project recorded (files #included by others
+    are not compiled on their own)."""
+    try:
+        units = json.loads((out_dir / MANIFEST).read_text(encoding="utf-8"))["units"]
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
+        return []
+    return [out_dir / u for u in units if (out_dir / u).is_file()]
+
+
 def check_compile(sycl_source: str | None = None, path: str | None = None, target: str = "cpu",
                   flags: list[str] | None = None) -> dict:
     if (sycl_source is None) == (path is None):
@@ -75,7 +86,8 @@ def check_compile(sycl_source: str | None = None, path: str | None = None, targe
         p = check_allowed(path, "path")
         if p.is_dir():
             root = p
-            srcs = sorted(x for x in p.rglob("*.cpp") if x.relative_to(p).parts[0] != "include")
+            srcs = _manifest_units(p) or \
+                sorted(x for x in p.rglob("*.cpp") if x.relative_to(p).parts[0] != "include")
         elif p.is_file():
             root, srcs = p.parent, [p]
         else:

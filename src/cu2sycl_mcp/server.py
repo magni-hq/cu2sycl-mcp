@@ -38,14 +38,21 @@ def translate_project(
     path: Annotated[str, Field(description="CUDA source directory, or one .cu file")],
     out_dir: Annotated[str, Field(description="output directory, outside path")],
     flags: Flags = [],  # noqa: B006 (pydantic copies defaults)
-    overwrite: Annotated[bool, Field(description="replace outputs edited since the last run")] = False,
+    overwrite: Annotated[bool, Field(description="replace hand-edited outputs")] = False,
+    check: Annotated[bool, Field(description="syntax-check too, if a compiler is set")] = True,
 ) -> str:
     """Translate CUDA to SYCL 2020 and write it to out_dir. Use first for any CUDA port.
 
     Cross-file analysis; .cu->.cpp, .cuh->.hpp, plus include/cu2sycl (keep it). Returns
-    files written, diagnostics grouped by code with a fix, and next steps.
+    diagnostics with fixes, the build command and any compile errors.
     """
-    return core.dumps(core.translate_project(path, out_dir, flags, overwrite))
+    r = core.translate_project(path, out_dir, flags, overwrite)
+    if check and compile_.find_compiler():
+        c = compile_.check_compile(path=r["out_dir"])
+        r["compile"] = {k: c[k] for k in ("ok", "failed") if k in c}
+        if c.get("ok"):
+            r["next"] = r["next"].replace("Build in out_dir", "Syntax check passed. Build in out_dir")
+    return core.dumps(r)
 
 
 @mcp.tool(annotations=_ann(True), structured_output=False)

@@ -172,11 +172,11 @@ def test_translate_project_writes_tree(roots):
     # cross-file analysis: the helper and the kernel get the nd_item
     assert "sycl::nd_item<1>" in hdr and "__global__" not in hdr
     assert (out / "include" / "cu2sycl" / "runtime.hpp").is_file()
-    assert f"-I {out / 'include'}" in r["next"]
+    assert r["build"] == "icpx -fsycl -std=c++17 -I include main.cpp" and "build command" in r["next"]
     g = codes(r)["UNKNOWN-KERNEL"]
     assert g["at"][0].startswith("main.cu:6: ") and "translate_project" in g["fix"]
     assert r["warnings"] >= 1
-    assert r["not_translated"] == ["Makefile"] and "build" in r["next"]
+    assert r["not_translated"] == ["Makefile"] and "build files" in r["next"]
     # inputs untouched
     assert (src / "main.cu").read_text().count("<<<") == 2
 
@@ -186,7 +186,7 @@ def test_translate_project_clean_result_is_small(roots):
     src.mkdir()
     (src / "a.cu").write_text(SAXPY)
     r = tproj(str(src), str(roots / "out"))
-    assert set(r) == {"out_dir", "files", "runtime", "next"}
+    assert set(r) == {"out_dir", "files", "runtime", "build", "next"}
 
 
 def test_translate_project_single_file(roots):
@@ -395,10 +395,34 @@ def test_check_compile_flags(fake_cc):
 def test_check_compile_path(fake_cc, roots):
     out = roots / "sycl"
     tproj(str(make_project(roots)), str(out))
+    assert ccomp(path=str(out)) == {"ok": True, "compiler": "fake_cc.py", "target": "cpu", "passed": 1}
+    (out / "main.cpp").write_text("BROKEN")
+    r = ccomp(path=str(out))
+    assert r["ok"] is False and r["passed"] == 0 and list(r["failed"]) == ["main.cpp"]
+    (out / "main.cpp").write_text("ok")
+    # without a manifest every .cpp outside include/ is a unit
+    (out / ".cu2sycl-manifest.json").unlink()
     (out / "extra.cpp").write_text("BROKEN")
     r = ccomp(path=str(out))
-    assert r["ok"] is False and r["passed"] == 1 and list(r["failed"]) == ["extra.cpp"]
-    assert ccomp(path=str(out / "main.cpp"))["ok"] is True
+    assert r["passed"] == 1 and list(r["failed"]) == ["extra.cpp"]
+
+
+def test_compile_units_skip_included_sources(roots):
+    src = roots / "inc"
+    src.mkdir()
+    (src / "kernels.cu").write_text("__global__ void k(float* a) { a[threadIdx.x] = 0; }\n")
+    (src / "main.cu").write_text('#include "kernels.cu"\nint main() { float* a; k<<<1, 1>>>(a); }\n')
+    (src / "util.cpp").write_text("int u() { return 1; }\n")
+    r = tproj(str(src), str(roots / "inc_out"))
+    assert r["build"].endswith(" main.cpp util.cpp")       # kernels.cu is #included, not compiled
+
+
+def test_translate_project_check_compiles_units(fake_cc, roots):
+    src = str(make_project(roots))
+    r = json.loads(server.translate_project(src, str(roots / "chk")))
+    assert r["compile"] == {"ok": True} and "Syntax check passed" in r["next"]
+    r = json.loads(server.translate_project(src, str(roots / "chk2"), check=False))
+    assert "compile" not in r
 
 
 def test_check_compile_argument_validation(roots, tmp_path_factory):

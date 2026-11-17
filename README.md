@@ -12,9 +12,9 @@ It runs over stdio.
 
 | tool | what it does |
 |---|---|
-| `translate_project(path, out_dir, flags=[], overwrite=false)` | The main tool. Translates a CUDA directory (cross-file analysis) or a single `.cu` file and writes the SYCL tree plus `include/cu2sycl/` to `out_dir`. Returns the files written, diagnostics grouped by code with a fix for each, files it did not translate (build files, data), and next steps. |
+| `translate_project(path, out_dir, flags=[], overwrite=false, check=true)` | The main tool. Translates a CUDA directory (cross-file analysis) or a single `.cu` file and writes the SYCL tree plus `include/cu2sycl/` to `out_dir`. Returns the files written, diagnostics grouped by code with a fix for each, the `build` command (only the compilation units: a `.cu` that another file `#include`s is not compiled on its own), files it did not translate (build files, data), and next steps. With a SYCL compiler configured, it also syntax-checks the build units and returns any errors in `compile`, so one call ends in either "syntax check passed" or the errors left to fix. |
 | `translate_cuda(source, filename="kernel.cu", flags=[])` | Translates a CUDA snippet passed as text, without file access. Returns a one-line JSON header (diagnostics with fixes), a blank line, then the SYCL source. |
-| `check_compile(path="", sycl_source="", target="cpu"\|"nvptx", flags=[])` | Syntax-checks a translated directory, a `.cpp` file or SYCL text with a local SYCL compiler, if one is installed. Returns the first errors of each failing file. |
+| `check_compile(path="", sycl_source="", target="cpu"\|"nvptx", flags=[])` | Syntax-checks a translated directory (its build units), a `.cpp` file or SYCL text with a local SYCL compiler, if one is installed. Returns the first errors of each failing file. |
 
 There is also a resource, `cu2sycl://guide` (how to port a CUDA project, and what
 cu2sycl cannot translate), and a prompt, `port_cuda_project(path, out_dir)`.
@@ -41,7 +41,8 @@ cu2sycl cannot translate), and a prompt, `port_cuda_project(path, out_dir)`.
   `sycl::queue` on `sycl::default_selector_v`, matching CUDA's default stream. The
   device is chosen at run time with `ONEAPI_DEVICE_SELECTOR`.
 * **Nothing silently left over.** The translated text is scanned for CUDA that
-  cu2sycl does not handle: cuBLAS/cuFFT/cuRAND, thrust/CUB, textures, `__half`, and
+  cu2sycl does not handle: cuFFT/cuRAND/cuSPARSE, thrust, textures, cuBLAS and CUB
+  calls beyond the runtime's shims, and
   leftover kernel syntax after a parse problem. Each hit is reported as
   `UNTRANSLATED` with its line in the output file.
 * **Hand fixes are safe.** `translate_project` records what it wrote in
@@ -132,7 +133,7 @@ separate several roots with `;`.
 | variable | meaning |
 |---|---|
 | `CU2SYCL_MCP_ROOTS` | Directories that `translate_project` and `check_compile` may read and write, separated by `:` (`;` on Windows). Default: the server's working directory. |
-| `CU2SYCL_SYCLCXX` | SYCL compiler for `check_compile`: a path such as `/opt/dpcpp/bin/clang++`, or a command such as `wsl /home/me/dpcpp/bin/clang++`. Default: `icpx` on `PATH`. |
+| `CU2SYCL_SYCLCXX` | SYCL compiler for `check_compile` and `translate_project(check=true)`: a path such as `/opt/dpcpp/bin/clang++`, or a command such as `wsl /home/me/dpcpp/bin/clang++`. Default: `icpx` on `PATH`. |
 | `CU2SYCL_SYCLCXX_FLAGS` | Extra flags for `check_compile`. |
 
 `check_compile(target="nvptx")` adds `-nocudalib`, so the NVIDIA syntax check works

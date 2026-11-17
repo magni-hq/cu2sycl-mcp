@@ -296,6 +296,18 @@ def _source_files(src: Path) -> tuple[list[Path], list[str]]:
     return files, [o.relative_to(src).as_posix() for o in others]
 
 
+_QUOTED_INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', re.M)
+UNIT_EXTS = {".cu", ".cpp", ".cc", ".cxx"}
+
+
+def compile_units(sources: dict[Path, str]) -> list[Path]:
+    """Sources to compile: .cu/.cpp files that no other project file #includes
+    (projects often #include "kernels.cu" into main.cu)."""
+    included = {PurePath(m.group(1).replace("\\", "/")).name
+                for text in sources.values() for m in _QUOTED_INCLUDE.finditer(text)}
+    return [p for p in sources if p.suffix.lower() in UNIT_EXTS and p.name not in included]
+
+
 def translate_project(*args, **kwargs) -> dict:
     try:
         return _translate_project(*args, **kwargs)
@@ -336,17 +348,20 @@ def _translate_project(path: str, out_dir: str, flags: list[str] | None = None,
 
     sources = {str(f): f.read_text(encoding="utf-8-sig", errors="surrogateescape") for f in files}
     results, diags = translate_sources(sources, opts)
+    units = {str(p) for p in compile_units({Path(k): v for k, v in sources.items()})}
 
     manifest_path = out / MANIFEST
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))["files"]
     except (FileNotFoundError, ValueError, KeyError, TypeError):
         manifest = {}
-    written, kept, texts = {}, [], {}
+    written, kept, texts, build_units = {}, [], {}, []
     for r in results:
         rel_in = Path(r.path).resolve().relative_to(root)
         rel_out = rel_in.with_name(r.out_path.name).as_posix()
         texts[rel_out] = r.text
+        if r.path in units or str(Path(r.path)) in units:
+            build_units.append(rel_out)
         dst = out / rel_out
         cur = _file_sha(dst)
         new = _sha(r.text)
@@ -361,7 +376,7 @@ def _translate_project(path: str, out_dir: str, flags: list[str] | None = None,
     shutil.copytree(RUNTIME_DIR, out / "include", dirs_exist_ok=True,
                     ignore=shutil.ignore_patterns("__pycache__"))
     out.mkdir(parents=True, exist_ok=True)
-    manifest_path.write_text(json.dumps({"files": manifest}, indent=0), encoding="utf-8")
+    manifest_path.write_text(json.dumps({"files": manifest, "units": build_units}, indent=0), encoding="utf-8")
 
     groups, hidden = group(collect(diags, texts, root), include_notes)
     result: dict = {"out_dir": str(out), "files": written}
@@ -376,7 +391,9 @@ def _translate_project(path: str, out_dir: str, flags: list[str] | None = None,
     result["runtime"] = RUNTIME_NOTE
     build = any(Path(o).name.lower() in ("makefile", "cmakelists.txt") or o.endswith((".mk", ".cmake"))
                 for o in others)
+    # what to compile, run from out_dir; -D/-I flags of the original build still apply
+    result["build"] = "icpx -fsycl -std=c++17 -I include " + " ".join(build_units)
     result["next"] = ("Fix each diagnostic (see fix). " if groups else "") + \
-        ("Port the build files to icpx -fsycl. " if build else "") + \
-        f"Compile with -I {out / 'include'} and run the program's tests."
+        ("Port the build files (keep their -D/-I flags). " if build else "") + \
+        "Build in out_dir with the build command, then run the program's tests."
     return result
