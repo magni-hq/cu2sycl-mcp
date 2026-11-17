@@ -50,6 +50,8 @@ cu2sycl cannot translate), and a prompt, `port_cuda_project(path, out_dir)`.
   occupancy queries (SYCL can only estimate them, so hard-coding a per-GPU value
   is wrong), and `SPIN-WAIT` for device loops that wait on another thread or block
   (SYCL guarantees no forward progress between work-groups).
+* **Large projects stay cheap.** Above 15 files, the result gives the file count and
+  the renaming rule instead of one entry per file.
 * **Hand fixes are safe.** `translate_project` records what it wrote in
   `out_dir/.cu2sycl-manifest.json`. A re-run does not overwrite a file that has
   changed since then (or that it did not write) unless `overwrite=true` is passed.

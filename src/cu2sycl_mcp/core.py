@@ -500,7 +500,15 @@ def _translate_project(path: str, out_dir: str, flags: list[str] | None = None,
 
     inputs = {Path(k).resolve().relative_to(root).as_posix(): v for k, v in sources.items()}
     groups, hidden = group(collect(diags, texts, root, inputs), include_notes)
-    result: dict = {"out_dir": str(out), "files": written}
+    result: dict = {"out_dir": str(out)}
+    if len(written) <= MAX_LISTED:
+        result["files"] = written
+    else:
+        # large projects: the rule, not one entry per file
+        renames = sorted({f"{PurePath(i).suffix}->{PurePath(o).suffix}"
+                          for i, o in written.items() if PurePath(i).suffix != PurePath(o).suffix})
+        result["files_written"] = len(written)
+        result["paths"] = "same as the input" + (", " + " ".join(renames) if renames else "")
     result.update(_summary(groups, hidden))
     if kept:
         result["not_overwritten"] = kept

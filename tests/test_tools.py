@@ -241,6 +241,18 @@ def test_translate_project_clean_result_is_small(roots):
     assert set(r) == {"out_dir", "files", "runtime", "build", "next"}
 
 
+def test_translate_project_large_lists_rule_not_files(roots):
+    src = roots / "big"
+    (src / "k").mkdir(parents=True)
+    for i in range(core.MAX_LISTED + 1):
+        (src / "k" / f"k{i}.cuh").write_text(f"__global__ void k{i}(float* a) {{ a[threadIdx.x] = {i}; }}\n")
+    (src / "main.cu").write_text("int main() { return 0; }\n")
+    r = tproj(str(src), str(roots / "bigout"))
+    assert "files" not in r and r["files_written"] == core.MAX_LISTED + 2
+    assert r["paths"] == "same as the input, .cu->.cpp .cuh->.hpp"
+    assert (roots / "bigout" / "k" / "k3.hpp").is_file()
+
+
 def test_translate_project_single_file(roots):
     src = make_project(roots)
     r = tproj(str(src / "main.cu"), str(roots / "one"))
