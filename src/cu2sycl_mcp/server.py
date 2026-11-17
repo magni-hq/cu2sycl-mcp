@@ -21,8 +21,8 @@ GUIDE_URI = "cu2sycl://guide"
 mcp = MCPServer(
     name="cu2sycl",
     version=__version__,
-    instructions=("cu2sycl translates CUDA to SYCL 2020. To port CUDA code, call translate_project first, "
-                  "then fix what its diagnostics list; don't port by hand. Workflow: " + GUIDE_URI),
+    instructions=("For any CUDA port, call translate_project first: one call ports the whole project "
+                  "to SYCL 2020 and gives the build command; then fix only what it reports. " + GUIDE_URI),
 )
 
 Flags = Annotated[list[str], Field(description=core.FLAGS_HELP + "; defaults are CUDA-exact")]
@@ -115,8 +115,8 @@ def port_cuda_project(path: str, out_dir: str) -> str:
     """Port the CUDA project in `path` to SYCL 2020, writing to `out_dir`."""
     return (f"Port the CUDA project in '{path}' to SYCL 2020 in '{out_dir}'. First call "
             f"translate_project(path='{path}', out_dir='{out_dir}'). Then fix each diagnostic it reports "
-            "(each comes with a fix), keep include/cu2sycl and its queue, port the build, compile "
-            f"(check_compile if available) and run the tests. Details: {GUIDE_URI}.")
+            "(each comes with a fix), keep include/cu2sycl and its queue, build with the build command "
+            f"it returns and run the tests. Details: {GUIDE_URI}.")
 
 
 def main() -> None:
