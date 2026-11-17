@@ -155,8 +155,9 @@ DIAGNOSTICS: dict[str, dict[str, str]] = {
         "level": "warning",
         "meaning": "A preprocessor condition tests CUDA_VERSION/CUDART_VERSION/__CUDACC_VER_*__, which "
                    "the SYCL build does not define, so the pre-version branch is kept.",
-        "fix": "Check the kept branch: if it uses old CUDA-only builtins (e.g. __shfl without _sync), "
-               "edit the CUDA source to use the newer branch and translate again.",
+        "fix": "Usually nothing: the kept branch is translated like any other code. Act only if it fails "
+               "to compile or its tests fail; then make the CUDA source take the newer branch and "
+               "translate again.",
     },
     "ID-RANGE-INT": {
         "level": "warning",
