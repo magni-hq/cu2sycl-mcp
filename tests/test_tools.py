@@ -462,3 +462,13 @@ def test_guide_and_prompt():
         assert word in g
     p = server.port_cuda_project("src", "out")
     assert "First call translate_project(path='src', out_dir='out')" in p and server.GUIDE_URI in p
+
+
+def test_build_one_command_per_program(roots):
+    src = roots / "variants"
+    src.mkdir()
+    (src / "common.cu").write_text("__global__ void k(int* a) { a[threadIdx.x] = 1; }\n")
+    (src / "main.cu").write_text("int main() { return 0; }\n")
+    (src / "main-um.cu").write_text("// int main() in a comment\nint main(int argc, char** argv) { return 0; }\n")
+    r = tproj(str(src), str(roots / "variants_out"))
+    assert r["build"] == [core.BUILD + "common.cpp main-um.cpp", core.BUILD + "common.cpp main.cpp"]

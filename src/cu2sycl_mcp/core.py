@@ -308,6 +308,20 @@ def compile_units(sources: dict[Path, str]) -> list[Path]:
     return [p for p in sources if p.suffix.lower() in UNIT_EXTS and p.name not in included]
 
 
+_MAIN = re.compile(r"\bint\s+main\s*\(")
+BUILD = "icpx -fsycl -std=c++17 -I include "
+
+
+def build_commands(units: list[str], texts: dict[str, str]) -> str | list[str]:
+    """One compile command, or one per program when several units define main()
+    (a directory holding variants such as main.cu and main-um.cu)."""
+    mains = [u for u in units if _MAIN.search(_COMMENT_OR_STRING.sub(" ", texts.get(u, "")))]
+    if len(mains) < 2:
+        return BUILD + " ".join(units)
+    shared = [u for u in units if u not in mains]
+    return [BUILD + " ".join([*shared, m]) for m in mains]
+
+
 def translate_project(*args, **kwargs) -> dict:
     try:
         return _translate_project(*args, **kwargs)
@@ -392,7 +406,7 @@ def _translate_project(path: str, out_dir: str, flags: list[str] | None = None,
     build = any(Path(o).name.lower() in ("makefile", "cmakelists.txt") or o.endswith((".mk", ".cmake"))
                 for o in others)
     # what to compile, run from out_dir; -D/-I flags of the original build still apply
-    result["build"] = "icpx -fsycl -std=c++17 -I include " + " ".join(build_units)
+    result["build"] = build_commands(build_units, texts)
     result["next"] = ("Fix each diagnostic (see fix). " if groups else "") + \
         ("Port the build files (keep their -D/-I flags). " if build else "") + \
         "Build in out_dir with the build command, then run the program's tests."
