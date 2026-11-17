@@ -155,6 +155,14 @@ int main() { float* a; cudaMalloc(&a, 4); k<<<1, 1>>>(a); cudaFree(a); }
     assert "UNTRANSLATED" not in codes(head), head
 
 
+def test_untranslated_nvrtc_and_driver_api():
+    src = ('#include <nvrtc.h>\nint main() { nvrtcProgram p; nvrtcCreateProgram(&p, "", 0, 0, 0, 0);\n'
+           "CUmodule m; cuModuleLoadData(&m, 0); }\n")
+    found = " ".join(codes(tcuda(src)[0])["UNTRANSLATED"]["at"])
+    for name in ("nvrtc.h", "nvrtcProgram", "nvrtcCreateProgram", "CUmodule", "cuModuleLoadData"):
+        assert name in found, name
+
+
 def test_leftovers_unit():
     assert core.leftovers("int x = threadIdx.x;\n__shared__ float s[4];\nk<<<1,1>>>();") == [
         (1, "threadIdx.x"), (2, "__shared__"), (3, "<<<")]

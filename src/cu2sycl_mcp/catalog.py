@@ -139,7 +139,8 @@ DIAGNOSTICS: dict[str, dict[str, str]] = {
                    "Reported by cu2sycl-mcp, which scans the translated text.",
         "fix": "Lines are in the output file. Port by hand: cuFFT/cuRAND/cuSPARSE and cuBLAS beyond "
                "the include/cu2sycl shim -> oneMKL, thrust -> oneDPL, CUB beyond the shim -> SYCL "
-               "group algorithms, textures -> plain loads. "
+               "group algorithms, textures -> plain loads, NVRTC/driver-API kernels -> ordinary "
+               "kernels compiled into the program. "
                "Leftover __global__/threadIdx/<<< means cu2sycl could not parse that code (simplify "
                "it and re-translate) or it sits in an inactive #if branch (ignore).",
     },

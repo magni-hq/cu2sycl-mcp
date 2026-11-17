@@ -42,7 +42,7 @@ cu2sycl cannot translate), and a prompt, `port_cuda_project(path, out_dir)`.
   device is chosen at run time with `ONEAPI_DEVICE_SELECTOR`.
 * **Nothing silently left over.** The translated text is scanned for CUDA that
   cu2sycl does not handle: cuFFT/cuRAND/cuSPARSE, thrust, textures, cuBLAS and CUB
-  calls beyond the runtime's shims, and
+  calls beyond the runtime's shims, NVRTC and the driver API, and
   leftover kernel syntax after a parse problem. Each hit is reported as
   `UNTRANSLATED` with its line in the output file.
 * **Hand fixes are safe.** `translate_project` records what it wrote in

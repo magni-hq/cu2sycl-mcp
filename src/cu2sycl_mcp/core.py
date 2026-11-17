@@ -94,7 +94,9 @@ def make_options(flags: list[str] | None = None) -> Options:
 # cu2sycl rewrites every CUDA construct it supports, so any of these surviving in the
 # output (outside comments and strings) is something the agent still has to port.
 _LEFTOVER = re.compile(
-    r"\b(?:cu(?:blas|fft|rand|sparse|solver|dnn)[A-Z_]\w*|curand_\w+|nccl[A-Z]\w*"
+    r"\b(?:cu(?:blas|fft|rand|sparse|solver|dnn)[A-Z_]\w*|curand_\w+|nccl[A-Z]\w*|nvrtc[A-Z]\w*"
+    r"|cu(?:Init|Device|Ctx|Module|Launch|MemAlloc|MemFree|Memcpy|Link|Func)\w*(?=\s*\()"
+    r"|CU(?:module|function|context|device|deviceptr|result|linkState)\b"
     r"|thrust::\w+|cub::\w+|tex(?:[123]D(?:Layered)?|1Dfetch|[123]DLod|CubemapLod?)\b|surf[123]D\w*"
     r"|texture\s*<|__global__|__shared__|__constant__|__syncthreads\b"
     r"|(?:threadIdx|blockIdx|blockDim|gridDim)\s*\.\s*[xyz]\b"
@@ -102,7 +104,9 @@ _LEFTOVER = re.compile(
 # cuda* runtime names are not scanned: cu2sycl reports unknown ones (UNSUPPORTED-API)
 # and user code often names its own helpers cudaCheck, cudaStatus, ...
 _INCLUDE = re.compile(r"^[ \t]*#[ \t]*include[ \t]*[<\"]((?:cuda|cublas|cufft|curand|cusparse|cusolver|"
-                      r"cudnn|nccl|thrust/|cub/|cooperative_groups/|texture_|surface_|helper_cuda)[^>\"]*)",
+                      r"cudnn|nccl|nvrtc|nvToolsExt|nvtx3/|thrust/|cub/|cooperative_groups/|texture_|"
+                      r"surface_|helper_cuda|vector_types|vector_functions|device_functions|"
+                      r"math_constants|driver_types|mma\.h)[^>\"]*)",
                       re.M)
 _INCLUDE_LINE = re.compile(r"^[ \t]*#[ \t]*include\b[^\n]*", re.M)
 _BUILTINS = {"threadIdx", "blockIdx", "blockDim", "gridDim"}
