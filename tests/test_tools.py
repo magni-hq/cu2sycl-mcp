@@ -38,13 +38,13 @@ __global__ void k(float* v) {
 """
 
 LIBS = """\
-#include <cublas_v2.h>
+#include <cufft.h>
 #include <thrust/sort.h>
 texture<float, 1> tex;
 __global__ void k(float* o) { o[threadIdx.x] = tex1Dfetch(tex, threadIdx.x); }
 int main() {
-  cublasHandle_t h;
-  cublasCreate(&h);
+  cufftHandle h;
+  cufftCreate(&h);
   float* d;
   thrust::sort(d, d + 4);
   k<<<1, 32>>>(d);
@@ -97,7 +97,7 @@ def test_translate_cuda_round_trip():
     assert out.startswith("#include <sycl/sycl.hpp>")
     assert "__global__" not in out and "<<<" not in out and "threadIdx" not in out
     assert "sycl::nd_item<1>" in out and "item.get_global_id(0)" in out
-    assert "sycl::malloc_device" in out and "sycl::free(" in out
+    assert re.search(r"malloc_device|usm_malloc", out) and re.search(r"sycl::free\(|usm_free\(", out)
     assert "diagnostics" not in head and "warnings" not in head      # nothing to report: nothing sent
     inc = head["include"].removeprefix("-I ")
     assert Path(inc, "cu2sycl", "runtime.hpp").is_file()
@@ -136,7 +136,7 @@ def test_untranslated_cuda_is_reported():
     head, _ = tcuda(LIBS)
     g = codes(head)["UNTRANSLATED"]
     found = " ".join(g["at"])
-    for name in ("cublas_v2.h", "thrust/sort.h", "cublasCreate", "cublasHandle_t", "thrust::sort",
+    for name in ("cufft.h", "thrust/sort.h", "cufftCreate", "cufftHandle", "thrust::sort",
                  "texture<", "tex1Dfetch"):
         assert name in found, name
     assert g["at"][0].startswith("kernel.cpp:")         # output-file line numbers

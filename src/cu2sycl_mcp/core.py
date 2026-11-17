@@ -113,6 +113,30 @@ def _blank(m: re.Match) -> str:
     return re.sub(r"[^\n]", " ", m.group(0))
 
 
+_LIBRARY_NAME = re.compile(r"cu(?:blas|fft|rand|sparse|solver|dnn)|curand_|nccl|thrust::|cub::|tex|surf|__half|__float2half")
+_runtime_names: tuple[set[str], set[str]] | None = None
+
+
+def runtime_names() -> tuple[set[str], set[str]]:
+    """(identifiers, namespaces) in the code of cu2sycl's runtime headers. The runtime
+    ships shims for parts of some CUDA libraries (cuBLAS, CUB, __half, ...); a library
+    name it defines is translated, not left over."""
+    global _runtime_names
+    if _runtime_names is None:
+        code = " ".join(_COMMENT_OR_STRING.sub(" ", h.read_text(encoding="utf-8", errors="replace"))
+                        for h in RUNTIME_DIR.rglob("*.hpp"))
+        _runtime_names = set(re.findall(r"\w+", code)), set(re.findall(r"\bnamespace\s+(\w+)", code))
+    return _runtime_names
+
+
+def _shimmed(name: str) -> bool:
+    if not _LIBRARY_NAME.match(name):
+        return False
+    ids, namespaces = runtime_names()
+    ns, sep, member = name.partition("::")
+    return ns in namespaces and member in ids if sep else name in ids
+
+
 def leftovers(text: str) -> list[tuple[int, str]]:
     """(line, name) of each distinct CUDA name still present in translated code."""
     found: dict[str, int] = {}
@@ -124,6 +148,8 @@ def leftovers(text: str) -> list[tuple[int, str]]:
         base = name.split(".")[0]
         # host code may name its own dim3 variables blockDim/gridDim (cu2sycl leaves those)
         if base in _BUILTINS and re.search(rf"\b(?:dim3|uint3|int|unsigned|size_t|auto)\s*[&*]?\s*{base}\b", code):
+            continue
+        if _shimmed(name):
             continue
         found.setdefault(name, code.count("\n", 0, m.start()) + 1)
     return sorted((ln, n) for n, ln in found.items())
