@@ -163,6 +163,50 @@ def test_untranslated_nvrtc_and_driver_api():
         assert name in found, name
 
 
+HAZARDS = """\
+__device__ int table[3] = {1, 2, 3};
+__device__ float addf(float* a, float v) {
+  int* p = (int*)a; int old = *p, assumed;
+  do { assumed = old; old = atomicCAS(p, assumed, __float_as_int(v + __int_as_float(assumed))); } while (assumed != old);
+  return __int_as_float(old);
+}
+__global__ void chain(volatile int* flags, int* lock, int n) {
+  if (threadIdx.x == 0) {
+    while (flags[blockIdx.x] == 0) ;
+    while (atomicCAS(lock, 0, 1) != 0) { __nanosleep(100); }
+    int v;
+    do { v = atomicAdd(&lock[1], 0); } while (v < n);
+    for (int i = 0; i < n; i++) { }
+    while (n-- > 0) {}
+    long long t = clock64() + 100; while (clock64() < t) ;
+  }
+}
+void host(int* f) { while (f[0] == 0); }
+int main() {
+  cudaDeviceProp p; cudaGetDeviceProperties(&p, 0);
+  int blocks = p.multiProcessorCount * (p.maxThreadsPerMultiProcessor / 256);
+  int nb; cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, chain, 256, 0);
+}
+"""
+
+
+def test_hazards_unit():
+    assert core.hazards(HAZARDS) == [
+        ("RESIDENCY", 21, "maxThreadsPerMultiProcessor"),
+        ("RESIDENCY", 22, "cudaOccupancyMaxActiveBlocksPerMultiprocessor"),
+        ("SPIN-WAIT", 9, "while (flags[blockIdx.x] == 0)"),
+        ("SPIN-WAIT", 10, "while (atomicCAS(lock, 0, 1) != 0)"),
+        ("SPIN-WAIT", 12, "while (v < n)")]
+    assert core.hazards(SAXPY) == []
+
+
+def test_hazards_reported_against_the_source():
+    head, _ = tcuda(HAZARDS)
+    c = codes(head)
+    assert c["SPIN-WAIT"]["at"][0] == "kernel.cu:9: while (flags[blockIdx.x] == 0)"
+    assert "resident" in c["SPIN-WAIT"]["fix"] and "hard-code" in c["RESIDENCY"]["fix"]
+
+
 def test_leftovers_unit():
     assert core.leftovers("int x = threadIdx.x;\n__shared__ float s[4];\nk<<<1,1>>>();") == [
         (1, "threadIdx.x"), (2, "__shared__"), (3, "<<<")]

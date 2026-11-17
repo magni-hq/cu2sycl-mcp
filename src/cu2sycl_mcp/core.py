@@ -160,6 +160,102 @@ def leftovers(text: str) -> list[tuple[int, str]]:
 
 
 # ---------------------------------------------------------------------------
+# run-time hazards in the CUDA source: code that translates cleanly but can hang or
+# misbehave on another GPU (reported against the input file)
+# ---------------------------------------------------------------------------
+
+# occupancy queries: SYCL has no exact equivalent, so the translation returns an estimate
+_RESIDENCY = re.compile(r"\b(?:maxThreadsPerMultiProcessor|maxBlocksPerMultiProcessor"
+                        r"|cudaDevAttrMax(?:ThreadsPerMultiProcessor|BlocksPerMultiprocessor)"
+                        r"|cudaOccupancy\w+)\b")
+_DEVICE_FN = re.compile(r"\b__(?:global|device)__\b")
+_LOOP = re.compile(r"\bwhile\s*\(|\bdo\s*\{")
+# conditions that change by themselves: assignments, CAS retry loops (the call
+# updates `expected`), timed waits on the clock
+_SIDE_EFFECT = re.compile(r"\+\+|--|(?<![=!<>])=(?!=)|compare_exchange|\bclock|globaltimer")
+_TRIVIAL = re.compile(r"(?:\s|;|\bcontinue\b|__nanosleep\s*\([^;{}]*\)|__threadfence\w*\s*\(\s*\)"
+                      r"|__syncwarp\s*\([^;{}]*\))*")
+_READ = re.compile(r"\bvolatile\b|\.load\s*\(|\b__ld\w+\s*\(|\batomic\w*\s*\(")
+_POLL = re.compile(r"\s*(?:[\w:<>]+\s+)?[\w.\[\]>-]+\s*=[^=][^;]*")
+
+
+def _close(code: str, i: int, o: str = "{", c: str = "}") -> int:
+    """Index just past the bracket matching the one at ``i``."""
+    depth = 0
+    for j in range(i, len(code)):
+        if code[j] == o:
+            depth += 1
+        elif code[j] == c:
+            depth -= 1
+            if depth == 0:
+                return j + 1
+    return len(code)
+
+
+def _device_spans(code: str) -> list[tuple[int, int]]:
+    """Bodies of __global__/__device__ functions (and __device__ lambdas)."""
+    spans: list[tuple[int, int]] = []
+    for m in _DEVICE_FN.finditer(code):
+        if spans and m.start() < spans[-1][1]:
+            continue
+        j, k = code.find("{", m.end()), code.find(";", m.end())
+        if j < 0 or 0 <= k < j:
+            continue
+        head = code[m.end():j]
+        if "(" not in head or "=" in head.split("(")[0]:
+            continue                          # a __device__ variable, not a function
+        spans.append((j, _close(code, j)))
+    return spans
+
+
+def _spins(code: str, a: int, b: int):
+    """(offset, condition) of loops in code[a:b] that only wait for memory to change:
+    nothing in the loop changes the condition, so another thread must."""
+    skip = set()
+    for m in _LOOP.finditer(code, a, b):
+        if m.start() in skip:
+            continue
+        if m.group(0).startswith("do"):
+            ob = m.end() - 1
+            cb = _close(code, ob)
+            w = re.match(r"\s*while\s*\(", code[cb:])
+            if not w:
+                continue
+            skip.add(code.index("while", cb))
+            body = code[ob + 1:cb - 1]
+            op = cb + w.end() - 1
+            polls = [s for s in body.split(";") if s.strip()]
+            waits = _TRIVIAL.fullmatch(body) or all(_POLL.fullmatch(s) and _READ.search(s) for s in polls)
+        else:
+            op = m.end() - 1
+            r = re.match(r"\s*([;{])", code[_close(code, op, "(", ")"):])
+            if not r:
+                continue
+            body = ""
+            if r.group(1) == "{":
+                ob = _close(code, op, "(", ")") + r.end() - 1
+                body = code[ob + 1:_close(code, ob) - 1]
+            waits = _TRIVIAL.fullmatch(body)
+        cond = code[op + 1:_close(code, op, "(", ")") - 1]
+        if waits and cond.strip() and not _SIDE_EFFECT.search(cond):
+            yield m.start(), " ".join(cond.split())
+
+
+def hazards(text: str) -> list[tuple[str, int, str]]:
+    """(code, line, what) of run-time hazards in CUDA source: occupancy queries and
+    device-side spin-waits. One entry per distinct name or condition."""
+    code = _COMMENT_OR_STRING.sub(_blank, text)
+    found: dict[tuple[str, str], int] = {}
+    for m in _RESIDENCY.finditer(code):
+        found.setdefault(("RESIDENCY", m.group(0)), code.count("\n", 0, m.start()) + 1)
+    for a, b in _device_spans(code):
+        for pos, cond in _spins(code, a, b):
+            what = "while (" + (cond if len(cond) <= 60 else cond[:57] + "...") + ")"
+            found.setdefault(("SPIN-WAIT", what), code.count("\n", 0, pos) + 1)
+    return sorted((c, ln, w) for (c, w), ln in found.items())
+
+
+# ---------------------------------------------------------------------------
 # diagnostics, grouped by code with the fix
 # ---------------------------------------------------------------------------
 
@@ -172,12 +268,18 @@ def _rel(file: str, root: Path | None) -> str:
     return file
 
 
-def collect(diags, texts: dict[str, str], root: Path | None) -> list[tuple[str, str, str, int, str]]:
-    """(level, code, file, line, message) for cu2sycl's diagnostics plus leftover CUDA.
+def collect(diags, texts: dict[str, str], root: Path | None,
+            inputs: dict[str, str] | None = None) -> list[tuple[str, str, str, int, str]]:
+    """(level, code, file, line, message) for cu2sycl's diagnostics, run-time hazards
+    and leftover CUDA.
 
     ``texts`` maps the output file label to its translated text: these line numbers
-    refer to the output, while cu2sycl's own diagnostics refer to the input."""
+    refer to the output, while cu2sycl's own diagnostics and the hazards found in
+    ``inputs`` (input label -> CUDA source) refer to the input."""
     items = [(d.level, d.code, _rel(d.file, root), d.line, d.message) for d in diags.items]
+    for label, text in (inputs or {}).items():
+        for code, line, what in hazards(text):
+            items.append(("warning", code, label, line, what))
     for label, text in texts.items():
         for line, name in leftovers(text):
             items.append(("warning", "UNTRANSLATED", label, line, name))
@@ -236,7 +338,7 @@ def translate_cuda(source: str, filename: str = "kernel.cu", flags: list[str] | 
     name = PurePath(filename.replace("\\", "/")).name or "kernel.cu"
     results, diags = translate_sources({name: source}, make_options(flags))
     r = results[0]
-    groups, hidden = group(collect(diags, {r.out_path.name: r.text}, None))
+    groups, hidden = group(collect(diags, {r.out_path.name: r.text}, None, {name: source}))
     head = {"output": r.out_path.name, "include": f"-I {RUNTIME_DIR}", **_summary(groups, hidden)}
     return dumps(head) + "\n\n" + r.text
 
@@ -396,7 +498,8 @@ def _translate_project(path: str, out_dir: str, flags: list[str] | None = None,
     out.mkdir(parents=True, exist_ok=True)
     manifest_path.write_text(json.dumps({"files": manifest, "units": build_units}, indent=0), encoding="utf-8")
 
-    groups, hidden = group(collect(diags, texts, root), include_notes)
+    inputs = {Path(k).resolve().relative_to(root).as_posix(): v for k, v in sources.items()}
+    groups, hidden = group(collect(diags, texts, root, inputs), include_notes)
     result: dict = {"out_dir": str(out), "files": written}
     result.update(_summary(groups, hidden))
     if kept:

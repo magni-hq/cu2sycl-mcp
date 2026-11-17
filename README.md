@@ -45,6 +45,11 @@ cu2sycl cannot translate), and a prompt, `port_cuda_project(path, out_dir)`.
   calls beyond the runtime's shims, NVRTC and the driver API, and
   leftover kernel syntax after a parse problem. Each hit is reported as
   `UNTRANSLATED` with its line in the output file.
+* **Run-time hazards are flagged.** Code that translates cleanly but can hang or
+  break on another GPU is reported against the CUDA source: `RESIDENCY` for
+  occupancy queries (SYCL can only estimate them, so hard-coding a per-GPU value
+  is wrong), and `SPIN-WAIT` for device loops that wait on another thread or block
+  (SYCL guarantees no forward progress between work-groups).
 * **Hand fixes are safe.** `translate_project` records what it wrote in
   `out_dir/.cu2sycl-manifest.json`. A re-run does not overwrite a file that has
   changed since then (or that it did not write) unless `overwrite=true` is passed.

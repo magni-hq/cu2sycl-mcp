@@ -1,7 +1,8 @@
 """cu2sycl diagnostic codes: what each means and how to fix it.
 
 The codes follow the diagnostics emitted by cu2sycl (``cu2sycl/analysis.py`` and
-``cu2sycl/translate.py``), plus UNTRANSLATED, which cu2sycl-mcp adds. Results carry
+``cu2sycl/translate.py``), plus UNTRANSLATED, RESIDENCY and SPIN-WAIT, which
+cu2sycl-mcp adds. Results carry
 the ``fix`` text next to each code; ``meaning`` documents the code for maintainers.
 """
 from __future__ import annotations
@@ -95,8 +96,8 @@ DIAGNOSTICS: dict[str, dict[str, str]] = {
         "level": "warning",
         "meaning": "cudaDeviceGetAttribute was called with an attribute that SYCL cannot query; the "
                    "result is set to 0.",
-        "fix": "Check how the value is used. Replace it with a sensible constant, or query a related "
-               "property with sycl::device::get_info in the SYCL output.",
+        "fix": "Check how the value is used. Query a related property with sycl::device::get_info in "
+               "the SYCL output; do not hard-code a per-GPU limit, since it differs between devices.",
     },
     "UNSUPPORTED-API": {
         "level": "warning",
@@ -143,6 +144,25 @@ DIAGNOSTICS: dict[str, dict[str, str]] = {
                "kernels compiled into the program. "
                "Leftover __global__/threadIdx/<<< means cu2sycl could not parse that code (simplify "
                "it and re-translate) or it sits in an inactive #if branch (ignore).",
+    },
+    "RESIDENCY": {
+        "level": "warning",
+        "meaning": "The code asks how many threads or blocks fit on a multiprocessor at once (occupancy). "
+                   "SYCL has no such query; cu2sycl's runtime returns an estimate. Reported by "
+                   "cu2sycl-mcp from the CUDA source.",
+        "fix": "Keep the runtime's estimate or derive the value from sycl::device::get_info "
+               "(max_compute_units, max_work_group_size); never hard-code a per-GPU figure, it differs "
+               "between GPUs. If correctness needs every work-group resident at once (see SPIN-WAIT), "
+               "size the grid so it stays below that bound on any device.",
+    },
+    "SPIN-WAIT": {
+        "level": "warning",
+        "meaning": "A device loop waits for memory that another thread or block writes (a flag, lock "
+                   "or counter). SYCL guarantees no forward progress between work-groups, or between "
+                   "lanes of a sub-group. Reported by cu2sycl-mcp from the CUDA source.",
+        "fix": "It hangs if the writer is not running: launch no more work-groups than can be resident "
+               "at once (see RESIDENCY), or split the kernel at the wait into separate launches. Take a "
+               "lock with one lane per sub-group. Run the tests with a timeout.",
     },
     "CUDA-ARCH": {
         "level": "warning",
