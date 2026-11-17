@@ -58,3 +58,20 @@ def test_no_boilerplate_on_clean_results(tmp_path, monkeypatch):
     monkeypatch.setenv(core.ROOTS_ENV, str(tmp_path))
     head = server.translate_cuda(SAXPY).partition("\n\n")[0]
     assert set(json.loads(head)) == {"output", "include"}
+
+
+def test_large_project_result_budget(tmp_path, monkeypatch):
+    """60 files, each with library leftovers: the result does not grow with the file count."""
+    monkeypatch.setenv(core.ROOTS_ENV, str(tmp_path))
+    src = tmp_path / "big"
+    src.mkdir()
+    for i in range(60):
+        (src / f"op{i:02d}.cu").write_text(
+            "#include <cusparse.h>\n"
+            f"__global__ void k{i}(float* a) {{ a[threadIdx.x] += 1; }}\n"
+            f"void run{i}(float* d) {{ cusparseHandle_t h; cusparseCreate(&h); k{i}<<<1, 32>>>(d); }}\n")
+    (src / "main.cu").write_text("int main() { return 0; }\n")
+    text = server.translate_project(str(src), str(tmp_path / "out"))
+    r = json.loads(text)
+    build = tokens(json.dumps(r["build"]))                       # one name per compile unit
+    assert tokens(text) - build <= 650 + tokens(str(tmp_path)) * 2, text

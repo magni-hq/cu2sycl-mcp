@@ -1,8 +1,8 @@
 """cu2sycl diagnostic codes: what each means and how to fix it.
 
 The codes follow the diagnostics emitted by cu2sycl (``cu2sycl/analysis.py`` and
-``cu2sycl/translate.py``), plus UNTRANSLATED, RESIDENCY and SPIN-WAIT, which
-cu2sycl-mcp adds. Results carry
+``cu2sycl/translate.py``), plus UNTRANSLATED, RESIDENCY, SPIN-WAIT and INLINE-PTX (and
+ACTIVEMASK when cu2sycl does not report it), which cu2sycl-mcp adds. Results carry
 the ``fix`` text next to each code; ``meaning`` documents the code for maintainers.
 """
 from __future__ import annotations
@@ -73,8 +73,9 @@ DIAGNOSTICS: dict[str, dict[str, str]] = {
     },
     "ACTIVEMASK": {
         "level": "warning",
-        "meaning": "__activemask() is replaced by 0xffffffff: SYCL cannot query which sub-group lanes are "
-                   "active.",
+        "meaning": "__activemask() is exact only on NVIDIA targets; elsewhere it returns 0xffffffff, "
+                   "since SYCL cannot query which sub-group lanes are active (counts of active lanes "
+                   "become the full sub-group).",
         "fix": "Make sure the code calls __activemask() only where the whole warp is converged, or "
                "rewrite the logic to not depend on the active-lane set.",
     },
@@ -144,6 +145,74 @@ DIAGNOSTICS: dict[str, dict[str, str]] = {
                "kernels compiled into the program. "
                "Leftover __global__/threadIdx/<<< means cu2sycl could not parse that code (simplify "
                "it and re-translate) or it sits in an inactive #if branch (ignore).",
+    },
+    "CXX20": {
+        "level": "note",
+        "meaning": "The source uses C++20 (concepts, requires); the translation keeps it.",
+        "fix": "Build with -std=c++20 (translate_project's build command already does).",
+    },
+    "INLINE-PTX": {
+        "level": "warning",
+        "meaning": "A device function contains inline assembly (PTX). cu2sycl keeps it as written; it "
+                   "compiles only for NVIDIA targets. Reported by cu2sycl-mcp from the CUDA source.",
+        "fix": "For other devices rewrite it in C++ (carry chains with 64-bit or unsigned __int128 "
+               "arithmetic, funnel shifts with shifts, lane/warp registers with sub_group queries); "
+               "keep the asm under #if defined(__NVPTX__) only as an NVIDIA fast path.",
+    },
+    "SAME-NAME": {
+        "level": "warning",
+        "meaning": "A non-static kernel or device function is defined in several compilation units. "
+                   "cu2sycl analyses the project as one program, so the definitions can be merged. "
+                   "Reported by cu2sycl-mcp from the CUDA source.",
+        "fix": "If these files are separate programs (one main each), translate each program on its "
+               "own (translate_project on a directory holding only its files). If they are one "
+               "program, CUDA would not link either: make all but one static.",
+    },
+    "DEVICE-RECURSION": {
+        "level": "warning",
+        "meaning": "A device function calls itself. SYCL device code cannot recurse; DPC++ rejects it.",
+        "fix": "Rewrite it as a loop, or with an explicit stack in a fixed-size local array, then "
+               "translate again.",
+    },
+    "DEVICE-VIRTUAL": {
+        "level": "error",
+        "meaning": "A virtual function is called in device code. SYCL device code has no virtual dispatch.",
+        "fix": "Replace the class hierarchy in device code with a type tag and a switch, or with "
+               "templates (one kernel per concrete type).",
+    },
+    "HOST-MAPPED": {
+        "level": "warning",
+        "meaning": "cudaHostGetDevicePointer on pageable host memory: the device can reach it only "
+                   "where it supports system USM.",
+        "fix": "Allocate the buffer with cudaHostAlloc/cudaMallocHost (translated to host USM), or "
+               "check the call's status and fall back to a device copy.",
+    },
+    "LAUNCH-PP": {
+        "level": "warning",
+        "meaning": "A kernel launch has #if/#ifdef lines between its arguments; every argument is kept "
+                   "as written.",
+        "fix": "Check that the launch passes the right arguments in the configuration you build. "
+               "Simplest: move the #if outside the launch, with one full launch per branch.",
+    },
+    "NOT-CXX": {
+        "level": "warning",
+        "meaning": "A file could not be tokenised as C/C++ (for example a generated or non-C++ file "
+                   "with a C++ extension), so it was not translated.",
+        "fix": "If it is part of the program, port it by hand; otherwise ignore it.",
+    },
+    "UNSUPPORTED-LIB": {
+        "level": "error",
+        "meaning": "A CUDA library (or part of one) that cu2sycl has no SYCL mapping for; its calls are "
+                   "left in the output.",
+        "fix": "Port those calls by hand: cuFFT/cuRAND/cuSPARSE/cuSOLVER -> oneMKL, Thrust and CUB "
+               "device-wide algorithms -> oneDPL; the UNTRANSLATED lines show where.",
+    },
+    "VAR-TEMPLATE-SYMBOL": {
+        "level": "warning",
+        "meaning": "A templated __constant__/__device__ variable is used with the kernel's template "
+                   "parameters; the launch assumes the kernel's parameter names match.",
+        "fix": "Check that the launch passes the right specialisation; if not, name the variable "
+               "with explicit template arguments in the kernel.",
     },
     "RESIDENCY": {
         "level": "warning",

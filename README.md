@@ -49,9 +49,16 @@ cu2sycl cannot translate), and a prompt, `port_cuda_project(path, out_dir)`.
   break on another GPU is reported against the CUDA source: `RESIDENCY` for
   occupancy queries (SYCL can only estimate them, so hard-coding a per-GPU value
   is wrong), and `SPIN-WAIT` for device loops that wait on another thread or block
-  (SYCL guarantees no forward progress between work-groups).
+  (SYCL guarantees no forward progress between work-groups). Also `INLINE-PTX`
+  (asm in device code compiles only for NVIDIA), `ACTIVEMASK` and `SAME-NAME`
+  (a non-static kernel or device function defined in several compilation units,
+  usually separate programs that should be translated one at a time).
+* **The build command follows the project.** It uses `-std=c++20`/`23` when the
+  build files or the code ask for it, and one command per program.
 * **Large projects stay cheap.** Above 15 files, the result gives the file count and
-  the renaming rule instead of one entry per file.
+  the renaming rule instead of one entry per file. Text every site of a diagnostic
+  shares is given once (`each`), and many sites with few distinct names come with
+  a count per name (`most`), so the result does not grow with the project.
 * **Hand fixes are safe.** `translate_project` records what it wrote in
   `out_dir/.cu2sycl-manifest.json`. A re-run does not overwrite a file that has
   changed since then (or that it did not write) unless `overwrite=true` is passed.

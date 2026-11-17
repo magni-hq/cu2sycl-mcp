@@ -7,6 +7,7 @@ Bad input raises ``ToolError`` subclasses, whose message the client sees.
 """
 from __future__ import annotations
 
+import collections
 import hashlib
 import json
 import os
@@ -168,6 +169,8 @@ def leftovers(text: str) -> list[tuple[int, str]]:
 _RESIDENCY = re.compile(r"\b(?:maxThreadsPerMultiProcessor|maxBlocksPerMultiProcessor"
                         r"|cudaDevAttrMax(?:ThreadsPerMultiProcessor|BlocksPerMultiprocessor)"
                         r"|cudaOccupancy\w+)\b")
+_ASM = re.compile(r"\b(?:asm|__asm__|__asm)\b(?:\s+(?:volatile|__volatile__))?\s*\(")
+_ACTIVEMASK = re.compile(r"\b__activemask\s*\(")
 _DEVICE_FN = re.compile(r"\b__(?:global|device)__\b")
 _LOOP = re.compile(r"\bwhile\s*\(|\bdo\s*\{")
 # conditions that change by themselves: assignments, CAS retry loops (the call
@@ -208,6 +211,37 @@ def _device_spans(code: str) -> list[tuple[int, int]]:
     return spans
 
 
+def device_names(text: str) -> set[str]:
+    """Names of the __global__/__device__ functions with external linkage defined in a
+    source (static and inline ones may repeat across files)."""
+    code = _COMMENT_OR_STRING.sub(_blank, text)
+    names = set()
+    for a, _ in _device_spans(code):
+        decl = code[max(code.rfind(";", 0, a), code.rfind("}", 0, a), code.rfind("{", 0, a)) + 1:a]
+        if re.search(r"\b(?:static|inline|__forceinline__|template)\b", decl):
+            continue
+        start = max(code.rfind("__global__", 0, a), code.rfind("__device__", 0, a)) + 10
+        head = re.sub(r"__launch_bounds__\s*\([^()]*\)|__attribute__\s*\(\([^;{]*?\)\)", " ", code[start:a])
+        m = re.search(r"(\w+)\s*\(", head)
+        if m and m.group(1) not in ("operator", "decltype", "alignas"):
+            names.add(m.group(1))
+    return names
+
+
+def same_names(inputs: dict[str, str]) -> list[tuple[str, int, str]]:
+    """(file, 0, message) for device functions defined in more than one compilation
+    unit (headers included into one unit are overloads, not separate definitions)."""
+    units = {p.as_posix() for p in compile_units({Path(k): v for k, v in inputs.items()})}
+    where: dict[str, list[str]] = {}
+    for label, text in inputs.items():
+        if label not in units:
+            continue
+        for n in device_names(text):
+            where.setdefault(n, []).append(label)
+    return [(files[0], 0, f"{n} also in {', '.join(files[1:3])}" + (" ..." if len(files) > 3 else ""))
+            for n, files in sorted(where.items()) if len(files) > 1]
+
+
 def _spins(code: str, a: int, b: int):
     """(offset, condition) of loops in code[a:b] that only wait for memory to change:
     nothing in the loop changes the condition, so another thread must."""
@@ -242,13 +276,20 @@ def _spins(code: str, a: int, b: int):
 
 
 def hazards(text: str) -> list[tuple[str, int, str]]:
-    """(code, line, what) of run-time hazards in CUDA source: occupancy queries and
-    device-side spin-waits. One entry per distinct name or condition."""
+    """(code, line, what) of run-time hazards in CUDA source: occupancy queries,
+    device-side spin-waits, inline PTX and __activemask. One entry per distinct name
+    or condition, and per device function for inline PTX."""
     code = _COMMENT_OR_STRING.sub(_blank, text)
     found: dict[tuple[str, str], int] = {}
     for m in _RESIDENCY.finditer(code):
         found.setdefault(("RESIDENCY", m.group(0)), code.count("\n", 0, m.start()) + 1)
+    for m in _ACTIVEMASK.finditer(code):
+        found.setdefault(("ACTIVEMASK", "__activemask()"), code.count("\n", 0, m.start()) + 1)
     for a, b in _device_spans(code):
+        m = _ASM.search(code, a, b)
+        if m:
+            ln = code.count("\n", 0, m.start()) + 1
+            found.setdefault(("INLINE-PTX", f"asm statement (line {ln})"), ln)
         for pos, cond in _spins(code, a, b):
             what = "while (" + (cond if len(cond) <= 60 else cond[:57] + "...") + ")"
             found.setdefault(("SPIN-WAIT", what), code.count("\n", 0, pos) + 1)
@@ -277,13 +318,32 @@ def collect(diags, texts: dict[str, str], root: Path | None,
     refer to the output, while cu2sycl's own diagnostics and the hazards found in
     ``inputs`` (input label -> CUDA source) refer to the input."""
     items = [(d.level, d.code, _rel(d.file, root), d.line, d.message) for d in diags.items]
+    if inputs and len(inputs) > 1:
+        for label, line, msg in same_names(inputs):
+            items.append(("warning", "SAME-NAME", label, line, msg))
+    seen = {(it[1], it[2], it[3]) for it in items}
     for label, text in (inputs or {}).items():
         for code, line, what in hazards(text):
-            items.append(("warning", code, label, line, what))
+            if (code, label, line) not in seen:     # cu2sycl may report the same site
+                items.append(("warning", code, label, line, what))
+    # headers cu2sycl already reports as unsupported libraries
+    libs = {h for it in items if it[1] == "UNSUPPORTED-LIB" for h in re.findall(r"<([^<>\s]+)>", it[4])}
     for label, text in texts.items():
         for line, name in leftovers(text):
-            items.append(("warning", "UNTRANSLATED", label, line, name))
+            if name not in libs:
+                items.append(("warning", "UNTRANSLATED", label, line, name))
     return items
+
+
+def _common_tail(msgs: list[str]) -> str:
+    """Boilerplate shared by every message of a group (said once, not per site)."""
+    if len(msgs) < 2:
+        return ""
+    tail = os.path.commonprefix([m[::-1] for m in msgs])[::-1]
+    if len(tail) < 40:
+        return ""
+    cut = tail.find(" ")                      # start at a word
+    return tail[cut:] if cut >= 0 else ""
 
 
 def group(items, include_notes: bool = False) -> tuple[list[dict], int]:
@@ -298,10 +358,19 @@ def group(items, include_notes: bool = False) -> tuple[list[dict], int]:
         by_code.setdefault(it[1], []).append(it)
     groups = []
     for code, its in sorted(by_code.items(), key=lambda kv: (rank.get(kv[1][0][0], 3), kv[0])):
-        sites = [f"{f}:{ln}: {msg}" if ln else f"{f}: {msg}" for _, _, f, ln, msg in its[:MAX_SITES]]
+        msgs = [it[4] for it in its]
+        tail = _common_tail(msgs)
+        heads = [m[:len(m) - len(tail)].rstrip(" :;,") if tail else m for m in msgs]
+        sites = [f"{f}:{ln}: {h}" if ln else f"{f}: {h}" for (_, _, f, ln, _), h in zip(its[:MAX_SITES], heads)]
         if len(its) > MAX_SITES:
             sites.append(f"+{len(its) - MAX_SITES} more")
         g = {"code": code, "level": its[0][0], "n": len(its), "at": sites}
+        if tail:
+            g["each"] = tail.strip()
+        counts = collections.Counter(heads)
+        if len(its) > MAX_SITES and 1 < len(counts) and len(counts) * 2 <= len(its):
+            # many sites, few distinct names: the scope of the work at a glance
+            g["most"] = dict(counts.most_common(MAX_SITES))
         if code in DIAGNOSTICS:
             g["fix"] = DIAGNOSTICS[code]["fix"]
         groups.append(g)
@@ -416,16 +485,26 @@ def compile_units(sources: dict[Path, str]) -> list[Path]:
 
 _MAIN = re.compile(r"\bint\s+main\s*\(")
 BUILD = "icpx -fsycl -std=c++17 -I include "
+# the C++ standard a build file asks for (nvcc/CMake spellings)
+_STD = re.compile(r"-std=(?:c|gnu)\+\+(\d\d)|(?:CMAKE_(?:CXX|CUDA)_STANDARD|(?:cxx|cuda)_std_)\s*(\d\d)")
 
 
-def build_commands(units: list[str], texts: dict[str, str]) -> str | list[str]:
+def cxx_standard(build_texts: list[str], cxx20: bool) -> int:
+    """17, or newer when the build files or the translation (cu2sycl's CXX20) need it."""
+    found = [int(a or b) for text in build_texts for a, b in _STD.findall(text)]
+    std = max([17, *(s for s in found if s in (17, 20, 23))])
+    return max(std, 20) if cxx20 else std
+
+
+def build_commands(units: list[str], texts: dict[str, str], std: int = 17) -> str | list[str]:
     """One compile command, or one per program when several units define main()
     (a directory holding variants such as main.cu and main-um.cu)."""
+    build = BUILD.replace("c++17", f"c++{std}")
     mains = [u for u in units if _MAIN.search(_COMMENT_OR_STRING.sub(" ", texts.get(u, "")))]
     if len(mains) < 2:
-        return BUILD + " ".join(units)
+        return build + " ".join(units)
     shared = [u for u in units if u not in mains]
-    return [BUILD + " ".join([*shared, m]) for m in mains]
+    return [build + " ".join([*shared, m]) for m in mains]
 
 
 def translate_project(*args, **kwargs) -> dict:
@@ -521,7 +600,14 @@ def _translate_project(path: str, out_dir: str, flags: list[str] | None = None,
     build = any(Path(o).name.lower() in ("makefile", "cmakelists.txt") or o.endswith((".mk", ".cmake"))
                 for o in others)
     # what to compile, run from out_dir; -D/-I flags of the original build still apply
-    result["build"] = build_commands(build_units, texts)
+    build_texts = []
+    for o in others:
+        f = root / o
+        if (f.name.lower() in ("makefile", "cmakelists.txt") or f.suffix.lower() in (".mk", ".cmake")) \
+                and f.stat().st_size < 1 << 20:
+            build_texts.append(f.read_text(encoding="utf-8", errors="replace"))
+    std = cxx_standard(build_texts, any(d.code == "CXX20" for d in diags.items))
+    result["build"] = build_commands(build_units, texts, std)
     result["next"] = ("Fix each diagnostic (see fix). " if groups else "") + \
         ("Port the build files (keep their -D/-I flags). " if build else "") + \
         "Build in out_dir with the build command, then run the program's tests."

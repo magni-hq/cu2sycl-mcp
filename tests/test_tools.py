@@ -134,9 +134,14 @@ def test_translate_cuda_header_and_filename_sanitised():
 
 def test_untranslated_cuda_is_reported():
     head, _ = tcuda(LIBS)
-    g = codes(head)["UNTRANSLATED"]
+    c = codes(head)
+    g = c["UNTRANSLATED"]
     found = " ".join(g["at"])
-    for name in ("cufft.h", "thrust/sort.h", "cufftCreate", "cufftHandle", "thrust::sort",
+    # library headers come from cu2sycl's UNSUPPORTED-LIB, once, with the shared text said once
+    lib = c["UNSUPPORTED-LIB"]
+    assert "cufft.h" in " ".join(lib["at"]) and "cufft.h" not in found
+    assert lib["each"].startswith("has no SYCL mapping") and all(len(s) < 60 for s in lib["at"])
+    for name in ("cufftCreate", "cufftHandle", "thrust::sort",
                  "texture<", "tex1Dfetch"):
         assert name in found, name
     assert g["at"][0].startswith("kernel.cpp:")         # output-file line numbers
@@ -159,7 +164,7 @@ def test_untranslated_nvrtc_and_driver_api():
     src = ('#include <nvrtc.h>\nint main() { nvrtcProgram p; nvrtcCreateProgram(&p, "", 0, 0, 0, 0);\n'
            "CUmodule m; cuModuleLoadData(&m, 0); }\n")
     found = " ".join(codes(tcuda(src)[0])["UNTRANSLATED"]["at"])
-    for name in ("nvrtc.h", "nvrtcProgram", "nvrtcCreateProgram", "CUmodule", "cuModuleLoadData"):
+    for name in ("nvrtcProgram", "nvrtcCreateProgram", "CUmodule", "cuModuleLoadData"):
         assert name in found, name
 
 
@@ -198,6 +203,57 @@ def test_hazards_unit():
         ("SPIN-WAIT", 10, "while (atomicCAS(lock, 0, 1) != 0)"),
         ("SPIN-WAIT", 12, "while (v < n)")]
     assert core.hazards(SAXPY) == []
+
+
+def test_hazards_inline_ptx_and_activemask():
+    src = (
+        "__device__ unsigned addc(unsigned a, unsigned b) {\n"
+        '  unsigned r; asm volatile("add.cc.u32 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b)); return r; }\n'
+        "__global__ void k(int* o) { o[0] = __popc(__activemask()) + addc(1, 2); }\n"
+        'void host() { asm("nop"); }\n')
+    assert core.hazards(src) == [("ACTIVEMASK", 3, "__activemask()"),
+                                 ("INLINE-PTX", 2, "asm statement (line 2)")]
+    c = codes(tcuda(src)[0])
+    assert "__NVPTX__" in c["INLINE-PTX"]["fix"] and c["ACTIVEMASK"]["n"] == 1
+
+
+def test_group_says_shared_text_once_and_summarises_names():
+    items = [("warning", "U", f"f{i}.cpp", 1, f"name{i % 2}") for i in range(20)]
+    items += [("error", "L", "a.cu", 0, f"<h{i}.h>: lib{i} has no SYCL mapping in cu2sycl; calls are left as is")
+              for i in range(3)]
+    groups, _ = core.group(items)
+    lib, u = groups
+    assert lib["at"][0] == "a.cu: <h0.h>: lib0" and lib["each"].startswith("has no SYCL mapping")
+    assert u["most"] == {"name0": 10, "name1": 10} and "each" not in u
+
+
+def test_same_name_across_units(roots):
+    src = roots / "progs"
+    src.mkdir()
+    for f, v in (("a.cu", 1), ("b.cu", 2)):
+        (src / f).write_text(
+            f"static __device__ float h(float x) {{ return x * {v}; }}\n"
+            f"__global__ void k(float* o) {{ o[threadIdx.x] = h({v}); }}\n"
+            "int main() { float* d; cudaMalloc(&d, 4); k<<<1, 1>>>(d); }\n")
+    (src / "common.cuh").write_text("__device__ float g(float x) { return x; }\n")
+    r = tproj(str(src), str(roots / "progs_out"))
+    g = codes(r)["SAME-NAME"]
+    assert g["at"] == ["a.cu: k also in b.cu"] and "separate programs" in g["fix"]
+    assert isinstance(r["build"], list) and len(r["build"]) == 2
+    assert core.same_names({"one.cu": SAXPY}) == []
+
+
+def test_build_standard_follows_build_files_and_cxx20(roots):
+    assert core.cxx_standard([], False) == 17
+    assert core.cxx_standard(["set(CMAKE_CUDA_STANDARD 20)"], False) == 20
+    assert core.cxx_standard(["NVCCFLAGS = -std=c++14 -O3"], False) == 17
+    assert core.cxx_standard(["target_compile_features(x PUBLIC cxx_std_23)"], False) == 23
+    assert core.cxx_standard([], True) == 20
+    src = roots / "c20"
+    src.mkdir()
+    (src / "main.cu").write_text(SAXPY)
+    (src / "CMakeLists.txt").write_text("set(CMAKE_CXX_STANDARD 20)\n")
+    assert tproj(str(src), str(roots / "c20out"))["build"].startswith("icpx -fsycl -std=c++20 ")
 
 
 def test_hazards_reported_against_the_source():
