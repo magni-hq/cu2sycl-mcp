@@ -675,6 +675,27 @@ def project_flags(build_texts: list[str], root: Path | None = None) -> dict[str,
 _COMMENT_OR_BUILD = re.compile(r"(?m)#.*$")      # make/cmake comments
 
 
+_OMP_PRAGMA = re.compile(r"^[ \t]*#[ \t]*pragma[ \t]+omp\b", re.M)
+_LOCAL_INCLUDE = re.compile(r"^[ \t]*#[ \t]*include[ \t]*\"([^\"]+)\"", re.M)
+
+
+def _uses_omp(unit: str, texts: dict[str, str]) -> bool:
+    """An OpenMP pragma in the unit or in a project header it includes (transitively)."""
+    todo, seen = [unit], set()
+    while todo:
+        f = todo.pop()
+        if f in seen or f not in texts:
+            continue
+        seen.add(f)
+        if _OMP_PRAGMA.search(texts[f]):
+            return True
+        here = PurePath(f).parent
+        for inc in _LOCAL_INCLUDE.findall(texts[f]):
+            p = os.path.normpath((here / inc).as_posix()).replace("\\", "/")
+            todo.append(p[2:] if p.startswith("./") else p)
+    return False
+
+
 def build_commands(units: list[str], texts: dict[str, str], std: int = 17,
                    pf: dict | None = None) -> str | list[str]:
     """One compile command, or one per program when several units define main()
@@ -692,7 +713,7 @@ def build_commands(units: list[str], texts: dict[str, str], std: int = 17,
             objs = [PurePath(u).with_suffix(".o").name for u in host]
             units = [u for u in units if u not in host]
             libs.append("-lgomp")
-        if any(re.search(r"#\s*pragma\s+omp\b", texts.get(u, "")) for u in units):
+        if any(_uses_omp(u, texts) for u in units):
             build += "-fopenmp "                # OpenMP inside SYCL files needs icpx
     tail = " ".join(objs + libs)
     tail = " " + tail if tail else ""

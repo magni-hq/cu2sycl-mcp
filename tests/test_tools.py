@@ -335,8 +335,11 @@ def test_build_keeps_host_flags_and_compiles_openmp_files_with_gxx():
     assert cmds == ["g++ -std=c++17 -fopenmp -O3 -DN=4 -c ref.cpp",
                     "icpx -fsycl -std=c++17 -I include -O3 -DN=4 main.cpp ref.o -lm -lgomp"]
     # OpenMP inside a SYCL file stays with the SYCL compiler
-    texts["main.cpp"] += "#pragma omp parallel\n"
+    texts["main.cpp"] += '#include "sub/reference.h"\n'
+    texts["sub/reference.h"] = '#include "../omp.hpp"\n'
+    texts["omp.hpp"] = "#pragma omp parallel\n"
     assert "-fopenmp main.cpp" in core.build_commands(["main.cpp", "ref.cpp"], texts, 17, pf)[1]
+    assert core._uses_omp("main.cpp", texts) and not core._uses_omp("missing.cpp", texts)
     # no OpenMP: one command with the flags, as before
     pf["openmp"] = False
     assert core.build_commands(["main.cpp", "ref.cpp"], texts, 17, pf) == \
