@@ -21,8 +21,8 @@ GUIDE_URI = "cu2sycl://guide"
 mcp = MCPServer(
     name="cu2sycl",
     version=__version__,
-    instructions=("For any CUDA port, call translate_project first: one call ports the whole project "
-                  "to SYCL 2020 and lists what is left (unsupported library calls too) with the build "
+    instructions=("For any CUDA port, small or large, call translate_project first: one call ports the "
+                  "whole project to SYCL 2020 and lists what is left (library calls too) with the build "
                   "command. " + GUIDE_URI),
 )
 
@@ -36,20 +36,21 @@ def _ann(read_only: bool) -> ToolAnnotations:
 
 @mcp.tool(annotations=_ann(False), structured_output=False)
 def translate_project(
-    path: Annotated[str, Field(description="CUDA directory or one .cu file")],
+    path: Annotated[str, Field(description="CUDA dir or one .cu file")],
     out_dir: Annotated[str, Field(description="output dir, outside path")],
     flags: Flags = [],  # noqa: B006 (pydantic copies defaults)
     overwrite: Annotated[bool, Field(description="overwrite hand edits")] = False,
     check: Annotated[bool, Field(description="also syntax-check, if a compiler is set")] = True,
 ) -> str:
-    """Port CUDA to SYCL 2020 in one call; use before hand porting, even with unsupported libs.
+    """Port CUDA to SYCL 2020 in one call. Start here at any size, even with unsupported libs.
 
-    Writes out_dir (.cu->.cpp, plus include/cu2sycl: keep it); sources untouched.
-    Returns what is left: library calls to port, diagnostics with fixes, build command.
+    Writes out_dir (+ include/cu2sycl: keep it); sources untouched. Returns what is
+    left: library calls to port, diagnostics + fixes, build command (project flags kept).
     """
     r = core.translate_project(path, out_dir, flags, overwrite)
+    check_flags = r.pop("_check_flags", [])        # the project's -std, -D and -I
     if check and compile_.find_compiler():
-        c = compile_.check_compile(path=r["out_dir"])
+        c = compile_.check_compile(path=r["out_dir"], flags=check_flags)
         r["compile"] = {k: c[k] for k in ("ok", "failed") if k in c}
         if c.get("ok"):
             r["next"] = r["next"].replace("Build in out_dir", "Syntax check passed. Build in out_dir")

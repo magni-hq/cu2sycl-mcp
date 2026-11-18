@@ -313,6 +313,68 @@ def test_build_standard_follows_build_files_and_cxx20(roots):
     assert tproj(str(src), str(roots / "c20out"))["build"].startswith("icpx -fsycl -std=c++20 ")
 
 
+def test_project_flags_unit(tmp_path):
+    (tmp_path / "inc").mkdir()
+    make = ("# -DCOMMENTED -fopenmp in a comment is ignored\n"
+            "NVCCFLAGS = -O3 -arch=sm_80 -Xcompiler -fopenmp -DUSE_FAST -DN=1024 -D__CUDA_NO_HALF__ "
+            "-I inc -Imissing -I$(CUDA)/include -I/usr/local/cuda/include\n"
+            "LIBS = -lm -lcublas -lcudart -lnvToolsExt -lz -pthread -lgomp\n")
+    pf = core.project_flags([make], tmp_path)
+    assert pf == {"cflags": ["-O3", "-DUSE_FAST", "-DN=1024", "-Iinc"],
+                  "libs": ["-lm", "-lz", "-pthread"], "openmp": True}
+    cm = "find_package(OpenMP REQUIRED)\nadd_definitions(-DDOUBLE)\ntarget_link_libraries(a OpenMP::OpenMP_CXX)\n"
+    assert core.project_flags([cm]) == {"cflags": ["-DDOUBLE"], "libs": [], "openmp": True}
+    assert core.project_flags(["CFLAGS = -O2 # -fopenmp\n"])["openmp"] is False
+
+
+def test_build_keeps_host_flags_and_compiles_openmp_files_with_gxx():
+    texts = {"main.cpp": "#include <sycl/sycl.hpp>\nint main() {}\n",
+             "ref.cpp": "#pragma omp parallel for\nfor (;;) {}\n"}
+    pf = {"cflags": ["-O3", "-DN=4"], "libs": ["-lm"], "openmp": True}
+    cmds = core.build_commands(["main.cpp", "ref.cpp"], texts, 17, pf)
+    assert cmds == ["g++ -std=c++17 -fopenmp -O3 -DN=4 -c ref.cpp",
+                    "icpx -fsycl -std=c++17 -I include -O3 -DN=4 main.cpp ref.o -lm -lgomp"]
+    # OpenMP inside a SYCL file stays with the SYCL compiler
+    texts["main.cpp"] += "#pragma omp parallel\n"
+    assert "-fopenmp main.cpp" in core.build_commands(["main.cpp", "ref.cpp"], texts, 17, pf)[1]
+    # no OpenMP: one command with the flags, as before
+    pf["openmp"] = False
+    assert core.build_commands(["main.cpp", "ref.cpp"], texts, 17, pf) == \
+        "icpx -fsycl -std=c++17 -I include -O3 -DN=4 main.cpp ref.cpp -lm"
+
+
+def test_translate_project_build_follows_the_makefile(roots):
+    src = roots / "omp"
+    src.mkdir()
+    (src / "main.cu").write_text(SAXPY.replace("int main", "void ref(float*, int);\nint main"))
+    (src / "ref.cpp").write_text("void ref(float* a, int n) {\n#pragma omp parallel for\n"
+                                 "for (int i = 0; i < n; i++) a[i] = 0; }\n")
+    (src / "Makefile").write_text("CFLAGS = -O3 -fopenmp -DCHECK\nmain: main.cu ref.cpp\n\tnvcc $(CFLAGS) -Xcompiler -fopenmp $^\n")
+    r = tproj(str(src), str(roots / "ompout"), check=False)
+    assert r["build"] == ["g++ -std=c++17 -fopenmp -O3 -DCHECK -c ref.cpp",
+                          "icpx -fsycl -std=c++17 -I include -O3 -DCHECK main.cpp ref.o -lgomp"], r["build"]
+    assert "_check_flags" not in r and "needs icpx" not in r["next"]
+    # the usual HeCBench layout: OpenMP reference code inside the .cu file itself
+    (src / "main.cu").write_text(SAXPY.replace("int main() {", "int main() {\n#pragma omp parallel\n{}\n"))
+    (src / "ref.cpp").unlink()
+    r = tproj(str(src), str(roots / "ompout2"), check=False)
+    assert r["build"] == "icpx -fsycl -std=c++17 -I include -O3 -DCHECK -fopenmp main.cpp", r["build"]
+    assert "OpenMP in SYCL files needs icpx" in r["next"]
+
+
+def test_make_conditionals_follow_the_defaults():
+    make = ("DEBUG = no\nVERIFY ?= yes\nCFLAGS := -O2\n"
+            "ifeq ($(DEBUG),yes)\n  CFLAGS += -g -DDEBUG\nelse\n  CFLAGS += -DNDEBUG\nendif\n"
+            "ifeq ($(VERIFY),yes)\n  CFLAGS += -DVERIFY -Xcompiler -fopenmp\nendif\n"
+            "ifdef USE_MPI\n  CFLAGS += -DMPI\nendif\n"
+            "ifneq ($(DEBUG),no)\n  CFLAGS += -DNOPE\nelse ifeq ($(VERIFY),yes)\n  CFLAGS += -DELSEIF\nendif\n")
+    assert core.project_flags([make]) == {"cflags": ["-O2", "-DNDEBUG", "-DVERIFY", "-DELSEIF"],
+                                          "libs": [], "openmp": True}
+    cmake = ("cmake_minimum_required(VERSION 3.18)\nset(CMAKE_BUILD_TYPE Release)\n"
+             "if(USE_DOUBLE)\n  add_definitions(-DUSE_DOUBLE)\nendif()\nadd_definitions(-DALWAYS)\n")
+    assert core.project_flags([cmake]) == {"cflags": ["-O3", "-DALWAYS"], "libs": [], "openmp": False}
+
+
 def test_hazards_reported_against_the_source():
     head, _ = tcuda(HAZARDS)
     c = codes(head)
@@ -600,6 +662,17 @@ def test_translate_project_check_compiles_units(fake_cc, roots):
     assert r["compile"] == {"ok": True} and "Syntax check passed" in r["next"]
     r = json.loads(server.translate_project(src, str(roots / "chk2"), check=False))
     assert "compile" not in r
+
+
+def test_translate_project_check_uses_the_project_flags(fake_cc, roots):
+    src = roots / "flagged"
+    src.mkdir()
+    (src / "main.cu").write_text("// NEEDS_FLAG\n" + SAXPY)
+    r = json.loads(server.translate_project(str(src), str(roots / "f1")))
+    assert r["compile"]["ok"] is False
+    (src / "Makefile").write_text("NVCCFLAGS = -DOK=1\n")
+    r = json.loads(server.translate_project(str(src), str(roots / "f2")))
+    assert r["compile"] == {"ok": True} and "-DOK=1" in r["build"]
 
 
 def test_check_compile_argument_validation(roots, tmp_path_factory):

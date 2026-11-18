@@ -56,8 +56,16 @@ cu2sycl cannot translate), and a prompt, `port_cuda_project(path, out_dir)`.
   (asm in device code compiles only for NVIDIA), `ACTIVEMASK` and `SAME-NAME`
   (a non-static kernel or device function defined in several compilation units,
   usually separate programs that should be translated one at a time).
-* **The build command follows the project.** It uses `-std=c++20`/`23` when the
-  build files or the code ask for it, and one command per program.
+* **The build command follows the project.** It keeps the original build's `-O`
+  level, `-D` macros, `-I` directories and non-CUDA libraries as the Makefile's
+  default configuration (its `ifeq`/`ifdef` defaults) or CMake sets them. It uses
+  `-std=c++20`/`23` when the build files or the code ask for it, and one command
+  per program. With OpenMP, files without SYCL code are compiled with
+  `g++ -fopenmp` and linked in, because DPC++ `clang++` ships no OpenMP runtime;
+  host reference code built without it runs much slower. The syntax check uses
+  the same `-std`, `-D` and `-I`.
+* **Library ports stay on the device.** `hand_port` and its next step say that
+  a host fallback (host LAPACK, host loops, one work-group) is a large slowdown.
 * **Large projects stay cheap.** Above 15 files, the result gives the file count and
   the renaming rule instead of one entry per file. Text every site of a diagnostic
   shares is given once (`each`), and many sites with few distinct names come with

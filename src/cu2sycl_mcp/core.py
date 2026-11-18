@@ -348,9 +348,10 @@ PORT_TO = {
     "CUB": "SYCL group algorithms (reduce_over_group, *_scan_over_group) or oneDPL",
     "cuRAND": "oneMKL rng (rng::device in kernels); or a counter-based RNG in the kernel",
     "cuSPARSE": "oneMKL sparse; or a plain CSR kernel",
-    "cuFFT": "oneMKL dft",
+    "cuFFT": "oneMKL dft; or FFT kernels on the device",
     "cuBLAS": "oneMKL blas (include/cu2sycl covers the common calls)",
-    "cuSOLVER": "oneMKL lapack",
+    "cuSOLVER": "oneMKL lapack on the device. Hand-written solvers must run in parallel on the "
+                "device: host LAPACK, host loops or one work-group are many times slower",
     "cuDNN": "oneDNN",
     "NCCL": "oneCCL, or drop it on one device",
     "NVRTC": "ordinary kernels compiled into the program",
@@ -358,7 +359,8 @@ PORT_TO = {
     "WMMA": "sycl_ext_oneapi_matrix joint_matrix, or plain FMA loops",
 }
 HAND_PORT_NOTE = ("All other code is translated: port only the hand_port calls and delete their "
-                  "#includes (use oneDPL/oneMKL only if installed, else plain SYCL). ")
+                  "#includes (use oneDPL/oneMKL only if installed, else plain SYCL). Keep that "
+                  "work on the device: a host fallback is a large slowdown. ")
 _HEADER = re.compile(r"[\w./+-]+\.(?:h|hpp|cuh)$|\w+/[\w./]*")
 
 
@@ -570,15 +572,138 @@ def cxx_standard(build_texts: list[str], cxx20: bool) -> int:
     return max(std, 20) if cxx20 else std
 
 
-def build_commands(units: list[str], texts: dict[str, str], std: int = 17) -> str | list[str]:
+# host compiler flags of the original build worth keeping (nvcc spells some via -Xcompiler)
+_OPENMP = re.compile(r"-f?openmp\b|-qopenmp\b|\bOpenMP(?:::|_CXX|\b)")
+_OPT = re.compile(r"(?<![\w-])-(O[0-3s]|Ofast)\b")
+_DEF = re.compile(r"(?<![\w-])-D\s?([A-Za-z_]\w*(?:=[\w.+-]+)?)(?=[\s\"')]|$)")
+_INC = re.compile(r"(?<![\w-])-I\s?([\w.][\w./-]*)(?=[\s\"')]|$)")
+_LIB = re.compile(r"(?<![\w-])-l([\w+-]+)\b|(?<![\w-])-pthread\b")
+_CUDA_LIB = re.compile(r"cu|nv|cuda", re.I)
+
+
+_CMAKE = re.compile(r"cmake_minimum_required|add_executable\s*\(|add_library\s*\(|\bproject\s*\(", re.I)
+_MK_ASSIGN = re.compile(r"\s*(?:override\s+|export\s+)?([A-Za-z_]\w*)\s*(:=|::=|\?=|\+=|=)\s*(.*?)\s*$")
+_MK_COND = re.compile(r"\s*(?:else\s+)?(ifn?eq)\s*\(\s*([^,]*?)\s*,\s*([^)]*?)\s*\)\s*$"
+                      r"|\s*(?:else\s+)?(ifn?eq)\s+[\"']([^\"']*)[\"']\s+[\"']([^\"']*)[\"']\s*$"
+                      r"|\s*(?:else\s+)?(ifn?def)\s+(\w+)\s*$")
+
+
+def _make_active(text: str) -> str:
+    """The lines of a Makefile its conditionals keep, with the variables' defaults:
+    `ifeq ($(DEBUG),yes)` with `DEBUG = no` drops the debug flags. Variables set only
+    from outside (environment, command line) count as empty."""
+    var: dict[str, str] = {}
+    out, stack = [], []          # stack: [active now, a branch was already taken]
+
+    def expand(s: str) -> str:
+        return re.sub(r"\$[({](\w+)[)}]", lambda m: var.get(m.group(1), ""), s).strip()
+
+    for line in text.splitlines():
+        outer = all(a for a, _ in stack[:-1]) if stack else True
+        m = _MK_COND.match(line)
+        if m:
+            kind = m.group(1) or m.group(4) or m.group(7)
+            if kind.endswith("def"):
+                ok = bool(var.get(m.group(8)))
+            else:
+                a, b = (m.group(2), m.group(3)) if m.group(1) else (m.group(5), m.group(6))
+                ok = expand(a) == expand(b)
+            ok = ok != kind.startswith("ifn")
+            if line.lstrip().startswith("else"):
+                if stack:
+                    taken = stack[-1][1]
+                    stack[-1] = [outer and not taken and ok, taken or ok]
+            else:
+                live = all(a for a, _ in stack)
+                stack.append([live and ok, ok])
+            continue
+        word = line.strip()
+        if word == "else" and stack:
+            stack[-1] = [outer and not stack[-1][1], True]
+            continue
+        if word == "endif" and stack:
+            stack.pop()
+            continue
+        if stack and not all(a for a, _ in stack):
+            continue
+        a = _MK_ASSIGN.match(line)
+        if a:
+            name, op, val = a.groups()
+            if op == "+=":
+                var[name] = (var.get(name, "") + " " + expand(val)).strip()
+            elif op != "?=" or name not in var:
+                var[name] = expand(val) if op in (":=", "::=") else val
+        out.append(line)
+    return "\n".join(out)
+
+
+def _cmake_unconditional(text: str) -> str:
+    """CMake lines outside if()/endif() blocks (options may switch those either way)."""
+    out, depth = [], 0
+    for line in text.splitlines():
+        s = line.strip().lower()
+        if re.match(r"if\s*\(", s):
+            depth += 1
+        elif re.match(r"endif\s*\(", s):
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            out.append(line)
+    return "\n".join(out)
+
+
+def project_flags(build_texts: list[str], root: Path | None = None) -> dict[str, list[str]]:
+    """{"cflags", "libs", "openmp"} from the original build files: -O level, -D macros,
+    -I directories that exist in the project, OpenMP, and non-CUDA libraries, as the
+    build's default configuration sets them."""
+    clean = [_COMMENT_OR_BUILD.sub("", t) for t in build_texts]
+    cmake = [t for t in clean if _CMAKE.search(t)]
+    text = "\n".join(_cmake_unconditional(t) if t in cmake else _make_active(t) for t in clean)
+    opt = _OPT.search(text)
+    level = opt.group(1) if opt else \
+        "O3" if any(re.search(r"CMAKE_BUILD_TYPE\s+\"?Release", t) for t in cmake) else None
+    defs = dict.fromkeys(d for d in _DEF.findall(text) if not d.startswith(("__CUDA", "CUDA_ARCH")))
+    incs = dict.fromkeys(i for i in _INC.findall(text)
+                         if "cuda" not in i.lower() and (root is None or (root / i).is_dir()))
+    libs = dict.fromkeys(m.group(0) for m in _LIB.finditer(text)
+                         if not (m.group(1) and _CUDA_LIB.match(m.group(1))) and m.group(1) != "gomp")
+    cflags = ([f"-{level}"] if level else []) + [f"-D{d}" for d in defs] + [f"-I{i}" for i in incs]
+    # CMake: find_package(OpenMP) / OpenMP::OpenMP_CXX often sit inside if(OpenMP_FOUND)
+    openmp = bool(_OPENMP.search(text)) or any(_OPENMP.search(t) for t in cmake)
+    return {"cflags": cflags, "libs": list(libs), "openmp": openmp}
+
+
+_COMMENT_OR_BUILD = re.compile(r"(?m)#.*$")      # make/cmake comments
+
+
+def build_commands(units: list[str], texts: dict[str, str], std: int = 17,
+                   pf: dict | None = None) -> str | list[str]:
     """One compile command, or one per program when several units define main()
-    (a directory holding variants such as main.cu and main-um.cu)."""
-    build = BUILD.replace("c++17", f"c++{std}")
+    (a directory holding variants such as main.cu and main-um.cu). The original
+    build's flags are kept; with OpenMP, files without SYCL code are compiled by g++,
+    since DPC++ clang++ ships no OpenMP runtime."""
+    pf = pf or {"cflags": [], "libs": [], "openmp": False}
+    flags = " ".join(pf["cflags"])
+    build = BUILD.replace("c++17", f"c++{std}") + (flags + " " if flags else "")
+    pre, objs, libs = [], [], list(pf["libs"])
+    if pf["openmp"]:
+        host = [u for u in units if "sycl" not in texts.get(u, "")]
+        if host:
+            pre.append(f"g++ -std=c++{std} -fopenmp {flags + ' ' if flags else ''}-c " + " ".join(host))
+            objs = [PurePath(u).with_suffix(".o").name for u in host]
+            units = [u for u in units if u not in host]
+            libs.append("-lgomp")
+        if any(re.search(r"#\s*pragma\s+omp\b", texts.get(u, "")) for u in units):
+            build += "-fopenmp "                # OpenMP inside SYCL files needs icpx
+    tail = " ".join(objs + libs)
+    tail = " " + tail if tail else ""
     mains = [u for u in units if _MAIN.search(_COMMENT_OR_STRING.sub(" ", texts.get(u, "")))]
     if len(mains) < 2:
-        return build + " ".join(units)
-    shared = [u for u in units if u not in mains]
-    return [build + " ".join([*shared, m]) for m in mains]
+        cmds = [build + " ".join(units) + tail]
+    else:
+        shared = [u for u in units if u not in mains]
+        cmds = [build + " ".join([*shared, m]) + tail for m in mains]
+    cmds = pre + cmds
+    return cmds[0] if len(cmds) == 1 else cmds
 
 
 def translate_project(*args, **kwargs) -> dict:
@@ -682,9 +807,15 @@ def _translate_project(path: str, out_dir: str, flags: list[str] | None = None,
                 and f.stat().st_size < 1 << 20:
             build_texts.append(f.read_text(encoding="utf-8", errors="replace"))
     std = cxx_standard(build_texts, any(d.code == "CXX20" for d in diags.items))
-    result["build"] = build_commands(build_units, texts, std)
+    pf = project_flags(build_texts, root)
+    result["build"] = build_commands(build_units, texts, std, pf)
+    cmds = result["build"] if isinstance(result["build"], list) else [result["build"]]
+    # for translate_project's syntax check (popped by the server, not sent)
+    result["_check_flags"] = [f"-std=c++{std}", *(f for f in pf["cflags"] if f[:2] in ("-D", "-I"))]
     result["next"] = (HAND_PORT_NOTE if libs else "") + \
         ("Fix each diagnostic (see fix). " if groups else "") + \
         ("Port the build files (keep their -D/-I flags). " if build else "") + \
+        ("OpenMP in SYCL files needs icpx; with DPC++ clang++ move that host code to a g++ file. "
+         if any("-fsycl" in c and "-fopenmp" in c for c in cmds) else "") + \
         "Build in out_dir with the build command, then run the program's tests."
     return result

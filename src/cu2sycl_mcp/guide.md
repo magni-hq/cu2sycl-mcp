@@ -15,11 +15,11 @@
    with CUDA default stream semantics. Each stream is another in-order queue on the
    same device. Pick the device with `ONEAPI_DEVICE_SELECTOR` (e.g. `opencl:cpu`,
    `cuda:gpu`).
-4. **Build and test.** Run the result's `build` command in `out_dir` (only
-   compilation units; an `#include`d `.cu` is not compiled alone) with the
-   original build's `-D`/`-I` flags; for NVIDIA add
-   `-fsycl-targets=nvptx64-nvidia-cuda`. `compile` holds syntax-check errors when
-   a compiler is set up. Then run the program's own tests.
+4. **Build and test.** Run the result's `build` commands in `out_dir`. They keep
+   the original build's `-O`/`-D`/`-I` flags and OpenMP (non-SYCL OpenMP files
+   go to `g++ -fopenmp`; DPC++ has no OpenMP runtime). For NVIDIA add
+   `-fsycl-targets=nvptx64-nvidia-cuda`. `compile` holds syntax-check errors.
+   Then run the program's own tests.
 
 **Not supported** (port by hand): textures/surfaces, dynamic parallelism,
 grid-wide cooperative groups, cuFFT/cuRAND/cuSPARSE/thrust (oneMKL/oneDPL if installed),
