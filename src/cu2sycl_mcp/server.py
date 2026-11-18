@@ -22,7 +22,8 @@ mcp = MCPServer(
     name="cu2sycl",
     version=__version__,
     instructions=("For any CUDA port, call translate_project first: one call ports the whole project "
-                  "to SYCL 2020 and gives the build command; then fix only what it reports. " + GUIDE_URI),
+                  "to SYCL 2020 and lists what is left (unsupported library calls too) with the build "
+                  "command. " + GUIDE_URI),
 )
 
 Flags = Annotated[list[str], Field(description=core.FLAGS_HELP + "; defaults are CUDA-exact")]
@@ -35,16 +36,16 @@ def _ann(read_only: bool) -> ToolAnnotations:
 
 @mcp.tool(annotations=_ann(False), structured_output=False)
 def translate_project(
-    path: Annotated[str, Field(description="CUDA source directory, or one .cu file")],
-    out_dir: Annotated[str, Field(description="output directory, outside path")],
+    path: Annotated[str, Field(description="CUDA directory or one .cu file")],
+    out_dir: Annotated[str, Field(description="output dir, outside path")],
     flags: Flags = [],  # noqa: B006 (pydantic copies defaults)
-    overwrite: Annotated[bool, Field(description="replace hand-edited outputs")] = False,
-    check: Annotated[bool, Field(description="syntax-check too, if a compiler is set")] = True,
+    overwrite: Annotated[bool, Field(description="overwrite hand edits")] = False,
+    check: Annotated[bool, Field(description="also syntax-check, if a compiler is set")] = True,
 ) -> str:
-    """Translate CUDA to SYCL 2020 and write it to out_dir. Use first for any CUDA port.
+    """Port CUDA to SYCL 2020 in one call; use before hand porting, even with unsupported libs.
 
-    Cross-file analysis; .cu->.cpp, .cuh->.hpp, plus include/cu2sycl (keep it). Returns
-    diagnostics with fixes, the build command and any compile errors.
+    Writes out_dir (.cu->.cpp, plus include/cu2sycl: keep it); sources untouched.
+    Returns what is left: library calls to port, diagnostics with fixes, build command.
     """
     r = core.translate_project(path, out_dir, flags, overwrite)
     if check and compile_.find_compiler():

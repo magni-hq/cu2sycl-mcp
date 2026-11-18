@@ -12,7 +12,7 @@ It runs over stdio.
 
 | tool | what it does |
 |---|---|
-| `translate_project(path, out_dir, flags=[], overwrite=false, check=true)` | The main tool. Translates a CUDA directory (cross-file analysis) or a single `.cu` file and writes the SYCL tree plus `include/cu2sycl/` to `out_dir`. Returns the files written, diagnostics grouped by code with a fix for each, the `build` command (only the compilation units: a `.cu` that another file `#include`s is not compiled on its own), files it did not translate (build files, data), and next steps. With a SYCL compiler configured, it also syntax-checks the build units and returns any errors in `compile`, so one call ends in either "syntax check passed" or the errors left to fix. |
+| `translate_project(path, out_dir, flags=[], overwrite=false, check=true)` | The main tool. Translates a CUDA directory (cross-file analysis) or a single `.cu` file and writes the SYCL tree plus `include/cu2sycl/` to `out_dir`. Returns the files written, library calls to port by hand (`hand_port`, per library), diagnostics grouped by code with a fix for each, the `build` command (only the compilation units: a `.cu` that another file `#include`s is not compiled on its own), files it did not translate (build files, data), and next steps. With a SYCL compiler configured, it also syntax-checks the build units and returns any errors in `compile`, so one call ends in either "syntax check passed" or the errors left to fix. |
 | `translate_cuda(source, filename="kernel.cu", flags=[])` | Translates a CUDA snippet passed as text, without file access. Returns a one-line JSON header (diagnostics with fixes), a blank line, then the SYCL source. |
 | `check_compile(path="", sycl_source="", target="cpu"\|"nvptx", flags=[])` | Syntax-checks a translated directory (its build units), a `.cpp` file or SYCL text with a local SYCL compiler, if one is installed. Returns the first errors of each failing file. |
 
@@ -41,10 +41,13 @@ cu2sycl cannot translate), and a prompt, `port_cuda_project(path, out_dir)`.
   `sycl::queue` on `sycl::default_selector_v`, matching CUDA's default stream. The
   device is chosen at run time with `ONEAPI_DEVICE_SELECTOR`.
 * **Nothing silently left over.** The translated text is scanned for CUDA that
-  cu2sycl does not handle: cuFFT/cuRAND/cuSPARSE, thrust, textures, cuBLAS and CUB
-  calls beyond the runtime's shims, NVRTC and the driver API, and
-  leftover kernel syntax after a parse problem. Each hit is reported as
-  `UNTRANSLATED` with its line in the output file.
+  cu2sycl does not handle. Library calls (cuFFT/cuRAND/cuSPARSE/cuSOLVER, Thrust,
+  cuBLAS and CUB beyond the runtime's shims, NVRTC and the driver API) come back
+  in `hand_port`: one entry per library with the calls, the first line in each
+  output file and what to port them to. An unsupported library never stops the
+  rest of the project from being translated. Other leftovers (textures, kernel
+  syntax after a parse problem) are reported as `UNTRANSLATED` with their line in
+  the output file.
 * **Run-time hazards are flagged.** Code that translates cleanly but can hang or
   break on another GPU is reported against the CUDA source: `RESIDENCY` for
   occupancy queries (SYCL can only estimate them, so hard-coding a per-GPU value

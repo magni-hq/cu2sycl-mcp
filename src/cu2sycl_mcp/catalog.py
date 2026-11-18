@@ -205,7 +205,8 @@ DIAGNOSTICS: dict[str, dict[str, str]] = {
         "meaning": "A CUDA library (or part of one) that cu2sycl has no SYCL mapping for; its calls are "
                    "left in the output.",
         "fix": "Port those calls by hand: cuFFT/cuRAND/cuSPARSE/cuSOLVER -> oneMKL, Thrust and CUB "
-               "device-wide algorithms -> oneDPL; the UNTRANSLATED lines show where.",
+               "device-wide algorithms -> oneDPL. translate_project and translate_cuda report "
+               "these per library in hand_port instead of as diagnostics.",
     },
     "VAR-TEMPLATE-SYMBOL": {
         "level": "warning",

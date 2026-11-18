@@ -50,7 +50,8 @@ def test_result_budgets(tmp_path, monkeypatch):
     for src in (SAXPY, WARP, LIBS):
         out = server.translate_cuda(src)
         head, _, body = out.partition("\n\n")
-        assert tokens(head) <= 60 + 140 * head.count('"fix"') + 8 * head.count(".cpp:"), head
+        hand_port = len(json.loads(head).get("hand_port", {}))   # ~35 tokens per library
+        assert tokens(head) <= 60 + 140 * head.count('"fix"') + 8 * head.count(".cpp:") + 35 * hand_port, head
         assert body and len(out) < len(body) + len(head) + 3
 
 
@@ -61,7 +62,7 @@ def test_no_boilerplate_on_clean_results(tmp_path, monkeypatch):
 
 
 def test_large_project_result_budget(tmp_path, monkeypatch):
-    """60 files, each with library leftovers: the result does not grow with the file count."""
+    """60 files, each with library calls: one hand_port entry, not growing with the file count."""
     monkeypatch.setenv(core.ROOTS_ENV, str(tmp_path))
     src = tmp_path / "big"
     src.mkdir()
@@ -74,4 +75,4 @@ def test_large_project_result_budget(tmp_path, monkeypatch):
     text = server.translate_project(str(src), str(tmp_path / "out"))
     r = json.loads(text)
     build = tokens(json.dumps(r["build"]))                       # one name per compile unit
-    assert tokens(text) - build <= 650 + tokens(str(tmp_path)) * 2, text
+    assert tokens(text) - build <= 350 + tokens(str(tmp_path)) * 2, text

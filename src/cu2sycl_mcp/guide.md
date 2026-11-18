@@ -4,11 +4,11 @@
    source directory (or one `.cu` file) before changing anything by hand. Its
    cross-file analysis threads `threadIdx`, `__shared__` and `__constant__` through
    helpers in other files; a manual or file-by-file port gets this wrong.
-2. **Fix the diagnostics.** Each code in the result comes with its `fix`. `errors`
-   cannot be expressed in SYCL as written; `warnings` need review. `UNTRANSLATED`
-   lists CUDA names still in the output. Edit the SYCL output, or fix the CUDA source
-   and translate again. A re-run never overwrites files you edited unless you pass
-   `overwrite=true`.
+2. **Fix what is left.** `hand_port` lists library calls to port by hand (the rest
+   of the code is translated). Each diagnostic code comes with its `fix`;
+   `UNTRANSLATED` is other CUDA left in the output. Edit the output, or fix the
+   CUDA and translate again. A re-run never overwrites files you edited unless
+   you pass `overwrite=true`.
 3. **Keep the runtime.** `include/cu2sycl/*.hpp` and the generated
    `cu2sycl::default_queue()`/`cu2sycl::launch` code are part of the port.
    `default_queue()` is an `in_order` `sycl::queue` on `sycl::default_selector_v`,
@@ -22,7 +22,7 @@
    a compiler is set up. Then run the program's own tests.
 
 **Not supported** (port by hand): textures/surfaces, dynamic parallelism,
-grid-wide cooperative groups, cuFFT/cuRAND/cuSPARSE/thrust (use oneMKL/oneDPL),
+grid-wide cooperative groups, cuFFT/cuRAND/cuSPARSE/thrust (oneMKL/oneDPL if installed),
 inline PTX, the driver API, CUDA graphs. cuBLAS (handles, GEMM family), CUB
 (block scan/reduce/load/store, device reduce/scan/sort) and `__half`/bf16 are
 covered by shims in `include/cu2sycl`; `UNTRANSLATED` lists what they miss.

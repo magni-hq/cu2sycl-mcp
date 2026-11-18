@@ -24,7 +24,7 @@ async def _exercise(client: Client) -> None:
     assert "--warp=fast" in schema["properties"]["flags"]["description"]
 
     desc = {t.name: t.description for t in tools.tools}
-    assert "Use first for any CUDA port" in desc["translate_project"]
+    assert "use before hand porting" in desc["translate_project"]
     assert "keep it" in desc["translate_project"]
     assert "translate_project" in desc["translate_cuda"]
     assert "call translate_project first" in client.instructions

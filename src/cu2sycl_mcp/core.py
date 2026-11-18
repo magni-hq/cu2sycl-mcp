@@ -17,6 +17,7 @@ from pathlib import Path, PurePath
 
 import cu2sycl
 from cu2sycl import Options, translate_sources
+from cu2sycl import tables as cu2sycl_tables
 from mcp.server.mcpserver.exceptions import ToolError
 
 from .catalog import DIAGNOSTICS
@@ -326,13 +327,83 @@ def collect(diags, texts: dict[str, str], root: Path | None,
         for code, line, what in hazards(text):
             if (code, label, line) not in seen:     # cu2sycl may report the same site
                 items.append(("warning", code, label, line, what))
-    # headers cu2sycl already reports as unsupported libraries
-    libs = {h for it in items if it[1] == "UNSUPPORTED-LIB" for h in re.findall(r"<([^<>\s]+)>", it[4])}
     for label, text in texts.items():
         for line, name in leftovers(text):
-            if name not in libs:
-                items.append(("warning", "UNTRANSLATED", label, line, name))
+            items.append(("warning", "UNTRANSLATED", label, line, name))
     return items
+
+
+# ---------------------------------------------------------------------------
+# library calls to port by hand: one entry per library instead of an error per header
+# and a warning per name, so a refused library does not swamp the result
+# ---------------------------------------------------------------------------
+
+_LIB_CALL = [(re.compile(p), lib) for p, lib in (
+    (r"thrust", "Thrust"), (r"cub::", "CUB"), (r"curand", "cuRAND"), (r"cusparse", "cuSPARSE"),
+    (r"cufft", "cuFFT"), (r"cublas", "cuBLAS"), (r"cusolver", "cuSOLVER"), (r"cudnn", "cuDNN"),
+    (r"nccl", "NCCL"), (r"nvrtc", "NVRTC"), (r"cu[A-Z]|CU[a-z]", "CUDA driver API"))]
+# where to port each library; oneDPL/oneMKL are not part of every SYCL install
+PORT_TO = {
+    "Thrust": "oneDPL algorithms on a device policy, USM for device_vector; or plain SYCL kernels",
+    "CUB": "SYCL group algorithms (reduce_over_group, *_scan_over_group) or oneDPL",
+    "cuRAND": "oneMKL rng (rng::device in kernels); or a counter-based RNG in the kernel",
+    "cuSPARSE": "oneMKL sparse; or a plain CSR kernel",
+    "cuFFT": "oneMKL dft",
+    "cuBLAS": "oneMKL blas (include/cu2sycl covers the common calls)",
+    "cuSOLVER": "oneMKL lapack",
+    "cuDNN": "oneDNN",
+    "NCCL": "oneCCL, or drop it on one device",
+    "NVRTC": "ordinary kernels compiled into the program",
+    "CUDA driver API": "ordinary kernels and the SYCL runtime",
+    "WMMA": "sycl_ext_oneapi_matrix joint_matrix, or plain FMA loops",
+}
+HAND_PORT_NOTE = ("All other code is translated: port only the hand_port calls and delete their "
+                  "#includes (use oneDPL/oneMKL only if installed, else plain SYCL). ")
+_HEADER = re.compile(r"[\w./+-]+\.(?:h|hpp|cuh)$|\w+/[\w./]*")
+
+
+def _library(name: str) -> str | None:
+    if _HEADER.fullmatch(name):
+        lib = cu2sycl_tables.unsupported_lib(name)
+        return lib and lib.split()[0]          # "CUB device-wide algorithms" -> "CUB"
+    return next((lib for pat, lib in _LIB_CALL if pat.match(name)), None)
+
+
+def split_libraries(items) -> tuple[list, dict]:
+    """(other items, {library: {"calls", "at", "to"}}) for library calls left in the output."""
+    rest, found = [], {}
+    for it in items:
+        lvl, code, file, line, msg = it
+        lib = name = None
+        if code == "UNTRANSLATED":
+            lib, name = _library(msg), msg
+        elif code == "UNSUPPORTED-LIB":
+            m = re.match(r"<([^<>\s]+)>|(cub::[\w:]+)", msg)
+            if m:
+                name = m.group(1) or m.group(2)
+                lib = _library(name) if m.group(1) else "CUB"
+                file = None                     # input-file site; the output lines say where
+        if not lib:
+            rest.append(it)
+            continue
+        e = found.setdefault(lib, {"calls": {}, "hdr": {}})
+        kind = "hdr" if _HEADER.fullmatch(name) else "calls"
+        e[kind].setdefault(name, None)
+        if file:
+            e[kind + "_at"] = e.get(kind + "_at", {})
+            e[kind + "_at"].setdefault(file, line)
+    out = {}
+    for lib, e in sorted(found.items()):
+        names = list(e["calls"] or e["hdr"])
+        at = e.get("calls_at") or e.get("hdr_at") or {}
+        sites = [f"{f}:{ln}" for f, ln in list(at.items())[:3]] + (
+            [f"+{len(at) - 3} files"] if len(at) > 3 else [])
+        out[lib] = {"calls": " ".join(names[:MAX_SITES]) + (f" +{len(names) - MAX_SITES} more"
+                                                            if len(names) > MAX_SITES else "")}
+        if sites:
+            out[lib]["at"] = " ".join(sites)
+        out[lib]["to"] = PORT_TO.get(lib, "a SYCL library, or a hand port")
+    return rest, out
 
 
 def _common_tail(msgs: list[str]) -> str:
@@ -377,8 +448,10 @@ def group(items, include_notes: bool = False) -> tuple[list[dict], int]:
     return groups, hidden
 
 
-def _summary(groups: list[dict], hidden: int) -> dict:
+def _summary(groups: list[dict], hidden: int, hand_port: dict | None = None) -> dict:
     out: dict = {}
+    if hand_port:
+        out["hand_port"] = hand_port
     for lvl in ("error", "warning"):
         n = sum(g["n"] for g in groups if g["level"] == lvl)
         if n:
@@ -407,8 +480,9 @@ def translate_cuda(source: str, filename: str = "kernel.cu", flags: list[str] | 
     name = PurePath(filename.replace("\\", "/")).name or "kernel.cu"
     results, diags = translate_sources({name: source}, make_options(flags))
     r = results[0]
-    groups, hidden = group(collect(diags, {r.out_path.name: r.text}, None, {name: source}))
-    head = {"output": r.out_path.name, "include": f"-I {RUNTIME_DIR}", **_summary(groups, hidden)}
+    rest, libs = split_libraries(collect(diags, {r.out_path.name: r.text}, None, {name: source}))
+    groups, hidden = group(rest)
+    head = {"output": r.out_path.name, "include": f"-I {RUNTIME_DIR}", **_summary(groups, hidden, libs)}
     return dumps(head) + "\n\n" + r.text
 
 
@@ -578,7 +652,8 @@ def _translate_project(path: str, out_dir: str, flags: list[str] | None = None,
     manifest_path.write_text(json.dumps({"files": manifest, "units": build_units}, indent=0), encoding="utf-8")
 
     inputs = {Path(k).resolve().relative_to(root).as_posix(): v for k, v in sources.items()}
-    groups, hidden = group(collect(diags, texts, root, inputs), include_notes)
+    rest, libs = split_libraries(collect(diags, texts, root, inputs))
+    groups, hidden = group(rest, include_notes)
     result: dict = {"out_dir": str(out)}
     if len(written) <= MAX_LISTED:
         result["files"] = written
@@ -588,7 +663,7 @@ def _translate_project(path: str, out_dir: str, flags: list[str] | None = None,
                           for i, o in written.items() if PurePath(i).suffix != PurePath(o).suffix})
         result["files_written"] = len(written)
         result["paths"] = "same as the input" + (", " + " ".join(renames) if renames else "")
-    result.update(_summary(groups, hidden))
+    result.update(_summary(groups, hidden, libs))
     if kept:
         result["not_overwritten"] = kept
         result["not_overwritten_why"] = "changed since cu2sycl wrote them; pass overwrite=true to replace"
@@ -608,7 +683,8 @@ def _translate_project(path: str, out_dir: str, flags: list[str] | None = None,
             build_texts.append(f.read_text(encoding="utf-8", errors="replace"))
     std = cxx_standard(build_texts, any(d.code == "CXX20" for d in diags.items))
     result["build"] = build_commands(build_units, texts, std)
-    result["next"] = ("Fix each diagnostic (see fix). " if groups else "") + \
+    result["next"] = (HAND_PORT_NOTE if libs else "") + \
+        ("Fix each diagnostic (see fix). " if groups else "") + \
         ("Port the build files (keep their -D/-I flags). " if build else "") + \
         "Build in out_dir with the build command, then run the program's tests."
     return result

@@ -135,17 +135,73 @@ def test_translate_cuda_header_and_filename_sanitised():
 def test_untranslated_cuda_is_reported():
     head, _ = tcuda(LIBS)
     c = codes(head)
-    g = c["UNTRANSLATED"]
-    found = " ".join(g["at"])
-    # library headers come from cu2sycl's UNSUPPORTED-LIB, once, with the shared text said once
-    lib = c["UNSUPPORTED-LIB"]
-    assert "cufft.h" in " ".join(lib["at"]) and "cufft.h" not in found
-    assert lib["each"].startswith("has no SYCL mapping") and all(len(s) < 60 for s in lib["at"])
-    for name in ("cufftCreate", "cufftHandle", "thrust::sort",
-                 "texture<", "tex1Dfetch"):
+    found = " ".join(c["UNTRANSLATED"]["at"])
+    # non-library leftovers stay UNTRANSLATED, with output-file lines and the fix
+    for name in ("texture<", "tex1Dfetch"):
         assert name in found, name
-    assert g["at"][0].startswith("kernel.cpp:")         # output-file line numbers
-    assert "oneMKL" in g["fix"]
+    assert c["UNTRANSLATED"]["at"][0].startswith("kernel.cpp:")
+    # library calls: one hand_port entry per library, no UNSUPPORTED-LIB error per header
+    assert "UNSUPPORTED-LIB" not in c and "errors" not in head
+    hp = head["hand_port"]
+    assert set(hp) == {"cuFFT", "Thrust"}
+    assert hp["cuFFT"]["calls"].split() == ["cufftHandle", "cufftCreate"]
+    assert hp["Thrust"]["calls"] == "thrust::sort"
+    assert hp["cuFFT"]["at"].startswith("kernel.cpp:") and "oneMKL" in hp["cuFFT"]["to"]
+    assert "cufft" not in found and "thrust" not in found
+
+
+def test_hand_port_keeps_the_rest_of_the_project(tmp_path, monkeypatch):
+    """A refused library does not sink the result: the kernels translate, the rest is listed."""
+    monkeypatch.setenv(core.ROOTS_ENV, str(tmp_path))
+    src = tmp_path / "p"
+    src.mkdir()
+    (src / "main.cu").write_text(
+        "#include <thrust/device_vector.h>\n#include <thrust/reduce.h>\n#include <curand_kernel.h>\n"
+        "__global__ void scale(float* x, int n) { int i = blockIdx.x * blockDim.x + threadIdx.x; "
+        "if (i < n) x[i] *= 2; }\n"
+        "__global__ void rnd(curandState* s, float* x) { int i = threadIdx.x; "
+        "curand_init(1, i, 0, &s[i]); x[i] = curand_uniform(&s[i]); }\n"
+        "int main() { thrust::device_vector<float> v(64); "
+        "scale<<<1, 64>>>(thrust::raw_pointer_cast(v.data()), 64); "
+        "return (int)thrust::reduce(v.begin(), v.end()); }\n")
+    (src / "util.cu").write_text("#include <thrust/sort.h>\nvoid s(float* d) { thrust::sort(d, d + 4); }\n")
+    r = tproj(str(src), str(tmp_path / "out"), check=False)
+    out = (tmp_path / "out" / "main.cpp").read_text()
+    assert "__global__" not in out and "threadIdx" not in out     # the kernels are translated
+    hp = r["hand_port"]
+    assert set(hp) == {"Thrust", "cuRAND"}
+    at = hp["Thrust"]["at"].split()
+    assert len(at) == 2 and at[0].startswith("main.cpp:") and at[1].startswith("util.cpp:"), hp
+    for name in ("thrust::device_vector", "thrust::reduce", "thrust::raw_pointer_cast", "thrust::sort"):
+        assert name in hp["Thrust"]["calls"]
+    assert "curand_init" in hp["cuRAND"]["calls"] and "curandState" in hp["cuRAND"]["calls"]
+    assert "errors" not in r and r["next"].startswith("All other code is translated")
+
+
+def test_hand_port_unit():
+    items = [("error", "UNSUPPORTED-LIB", "a.cu", 0, "<cusparse.h>: cuSPARSE has no SYCL mapping"),
+             ("error", "UNSUPPORTED-LIB", "a.cu", 3, "cub::DeviceSelect::Unique is not provided"),
+             ("warning", "UNTRANSLATED", "a.cpp", 9, "cusparse.h"),
+             ("warning", "UNTRANSLATED", "a.cpp", 12, "cusparseCreate"),
+             ("warning", "UNTRANSLATED", "b.cpp", 4, "cusparseSpMV"),
+             ("warning", "UNTRANSLATED", "a.cpp", 20, "tex1Dfetch"),
+             ("warning", "UNTRANSLATED", "a.cpp", 21, "cuda_runtime.h"),
+             ("warning", "UNTRANSLATED", "a.cpp", 22, "mma.h"),
+             ("warning", "UNTRANSLATED", "a.cpp", 23, "cuModuleLoad"),
+             ("warning", "SPIN-WAIT", "a.cu", 5, "while (f)")]
+    rest, hp = core.split_libraries(items)
+    assert [it[4] for it in rest] == ["tex1Dfetch", "cuda_runtime.h", "while (f)"]
+    assert hp["cuSPARSE"] == {"calls": "cusparseCreate cusparseSpMV", "at": "a.cpp:12 b.cpp:4",
+                              "to": core.PORT_TO["cuSPARSE"]}
+    assert hp["CUB"]["calls"] == "cub::DeviceSelect::Unique" and "at" not in hp["CUB"]
+    assert hp["WMMA"]["calls"] == "mma.h" and hp["WMMA"]["at"] == "a.cpp:22"
+    assert "cuModuleLoad" in hp["CUDA driver API"]["calls"]
+
+
+def test_hand_port_caps_names_and_files():
+    items = [("warning", "UNTRANSLATED", f"f{i}.cpp", 1, f"thrust::op{i}") for i in range(12)]
+    _, hp = core.split_libraries(items)
+    assert hp["Thrust"]["calls"].endswith("+4 more") and hp["Thrust"]["at"].endswith("+9 files")
 
 
 def test_untranslated_no_false_positives():
@@ -163,7 +219,8 @@ int main() { float* a; cudaMalloc(&a, 4); k<<<1, 1>>>(a); cudaFree(a); }
 def test_untranslated_nvrtc_and_driver_api():
     src = ('#include <nvrtc.h>\nint main() { nvrtcProgram p; nvrtcCreateProgram(&p, "", 0, 0, 0, 0);\n'
            "CUmodule m; cuModuleLoadData(&m, 0); }\n")
-    found = " ".join(codes(tcuda(src)[0])["UNTRANSLATED"]["at"])
+    hp = tcuda(src)[0]["hand_port"]
+    found = hp["NVRTC"]["calls"] + " " + hp["CUDA driver API"]["calls"]
     for name in ("nvrtcProgram", "nvrtcCreateProgram", "CUmodule", "cuModuleLoadData"):
         assert name in found, name
 
