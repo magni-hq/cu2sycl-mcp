@@ -17,15 +17,15 @@
    `cuda:gpu`).
 4. **Build and test.** Run the result's `build` commands in `out_dir`. They keep
    the original build's `-O`/`-D`/`-I` flags and OpenMP (non-SYCL OpenMP files
-   go to `g++ -fopenmp`; DPC++ has no OpenMP runtime). For NVIDIA add
+   go to `g++ -fopenmp`; DPC++ has no OpenMP runtime; `.c` files to gcc). For NVIDIA add
    `-fsycl-targets=nvptx64-nvidia-cuda`. `compile` holds syntax-check errors.
    Then run the program's own tests.
 
 **Not supported** (port by hand): textures/surfaces, dynamic parallelism,
-grid-wide cooperative groups, cuFFT/cuRAND/cuSPARSE/thrust (oneMKL/oneDPL if installed),
-inline PTX, the driver API, CUDA graphs. cuBLAS (handles, GEMM family), CUB
-(block scan/reduce/load/store, device reduce/scan/sort) and `__half`/bf16 are
-covered by shims in `include/cu2sycl`; `UNTRANSLATED` lists what they miss.
+grid-wide cooperative groups, inline PTX, the driver API, NVRTC, cuDNN, NCCL,
+CUDA graphs. Plain-SYCL shims in `include/cu2sycl` cover most of cuBLAS,
+cuSPARSE, dense cuSOLVER, cuFFT, cuRAND, Thrust, CUB, WMMA and `__half`/bf16:
+keep them; `hand_port` lists the calls they miss.
 
 **Approximated:**
 - Warp masks are taken as full (PARTIAL-MASK).

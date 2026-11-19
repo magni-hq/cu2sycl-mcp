@@ -41,8 +41,9 @@ cu2sycl cannot translate), and a prompt, `port_cuda_project(path, out_dir)`.
   `sycl::queue` on `sycl::default_selector_v`, matching CUDA's default stream. The
   device is chosen at run time with `ONEAPI_DEVICE_SELECTOR`.
 * **Nothing silently left over.** The translated text is scanned for CUDA that
-  cu2sycl does not handle. Library calls (cuFFT/cuRAND/cuSPARSE/cuSOLVER, Thrust,
-  cuBLAS and CUB beyond the runtime's shims, NVRTC and the driver API) come back
+  cu2sycl does not handle. cu2sycl's plain-SYCL shims cover most of cuBLAS,
+  cuSPARSE, dense cuSOLVER, cuFFT, cuRAND, Thrust, CUB and WMMA. Library calls they
+  miss, and libraries with no shim (cuDNN, NCCL, NVRTC, the driver API), come back
   in `hand_port`: one entry per library with the calls, the first line in each
   output file and what to port them to. An unsupported library never stops the
   rest of the project from being translated. Other leftovers (textures, kernel
@@ -58,7 +59,13 @@ cu2sycl cannot translate), and a prompt, `port_cuda_project(path, out_dir)`.
   usually separate programs that should be translated one at a time).
 * **The build command follows the project.** It keeps the original build's `-O`
   level, `-D` macros, `-I` directories and non-CUDA libraries as the Makefile's
-  default configuration (its `ifeq`/`ifdef` defaults) or CMake sets them. It uses
+  default configuration (its `ifeq`/`ifdef` defaults), CMake (including
+  `include_directories`) or a `build.sh`-style script sets them. A macro the build
+  gives a different value per program is left out and named in `next`. Plain C
+  files are copied unchanged and built with `gcc`, as objects linked in or as their
+  own program. When the original build uses nvcc fast math, `next` says how to match
+  it with `--use-fast-math` and warns against `-fgpu-flush-denormals-to-zero`, which
+  also zeroes fp16 subnormals on NVIDIA. It uses
   `-std=c++20`/`23` when the build files or the code ask for it, and one command
   per program. With OpenMP, files without SYCL code are compiled with
   `g++ -fopenmp` and linked in, because DPC++ `clang++` ships no OpenMP runtime;

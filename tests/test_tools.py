@@ -37,16 +37,18 @@ __global__ void k(float* v) {
 }
 """
 
-LIBS = """\
-#include <cufft.h>
-#include <thrust/sort.h>
+LIBS = """#include <cudnn.h>
+#include <cusparse.h>
 texture<float, 1> tex;
 __global__ void k(float* o) { o[threadIdx.x] = tex1Dfetch(tex, threadIdx.x); }
 int main() {
-  cufftHandle h;
-  cufftCreate(&h);
+  cudnnHandle_t h;
+  cudnnCreate(&h);
+  cusparseHandle_t s;
+  cusparseCreate(&s);
+  int n;
+  cusparseXcsrgeam2Nnz(s, 1, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, &n, 0);
   float* d;
-  thrust::sort(d, d + 4);
   k<<<1, 32>>>(d);
 }
 """
@@ -143,11 +145,12 @@ def test_untranslated_cuda_is_reported():
     # library calls: one hand_port entry per library, no UNSUPPORTED-LIB error per header
     assert "UNSUPPORTED-LIB" not in c and "errors" not in head
     hp = head["hand_port"]
-    assert set(hp) == {"cuFFT", "Thrust"}
-    assert hp["cuFFT"]["calls"].split() == ["cufftHandle", "cufftCreate"]
-    assert hp["Thrust"]["calls"] == "thrust::sort"
-    assert hp["cuFFT"]["at"].startswith("kernel.cpp:") and "oneMKL" in hp["cuFFT"]["to"]
-    assert "cufft" not in found and "thrust" not in found
+    assert set(hp) == {"cuDNN", "cuSPARSE"}
+    assert set(hp["cuDNN"]["calls"].split()) == {"cudnnHandle_t", "cudnnCreate"}
+    # the cuSPARSE shim covers cusparseCreate: only the call it lacks is listed
+    assert hp["cuSPARSE"]["calls"] == "cusparseXcsrgeam2Nnz"
+    assert hp["cuDNN"]["at"].startswith("kernel.cpp:") and "oneDNN" in hp["cuDNN"]["to"]
+    assert "cudnn" not in found and "cusparse" not in found
 
 
 def test_hand_port_keeps_the_rest_of_the_project(tmp_path, monkeypatch):
@@ -156,25 +159,23 @@ def test_hand_port_keeps_the_rest_of_the_project(tmp_path, monkeypatch):
     src = tmp_path / "p"
     src.mkdir()
     (src / "main.cu").write_text(
-        "#include <thrust/device_vector.h>\n#include <thrust/reduce.h>\n#include <curand_kernel.h>\n"
+        "#include <cudnn.h>\n#include <nccl.h>\n"
         "__global__ void scale(float* x, int n) { int i = blockIdx.x * blockDim.x + threadIdx.x; "
         "if (i < n) x[i] *= 2; }\n"
-        "__global__ void rnd(curandState* s, float* x) { int i = threadIdx.x; "
-        "curand_init(1, i, 0, &s[i]); x[i] = curand_uniform(&s[i]); }\n"
-        "int main() { thrust::device_vector<float> v(64); "
-        "scale<<<1, 64>>>(thrust::raw_pointer_cast(v.data()), 64); "
-        "return (int)thrust::reduce(v.begin(), v.end()); }\n")
-    (src / "util.cu").write_text("#include <thrust/sort.h>\nvoid s(float* d) { thrust::sort(d, d + 4); }\n")
+        "int main() { cudnnHandle_t h; cudnnCreate(&h); ncclComm_t c; ncclCommInitAll(&c, 1, 0); "
+        "float* x; cudaMalloc(&x, 256); scale<<<1, 64>>>(x, 64); cudnnDestroy(h); return 0; }\n")
+    (src / "util.cu").write_text("#include <cudnn.h>\nvoid s(cudnnTensorDescriptor_t* d) "
+                                 "{ cudnnCreateTensorDescriptor(d); }\n")
     r = tproj(str(src), str(tmp_path / "out"), check=False)
     out = (tmp_path / "out" / "main.cpp").read_text()
     assert "__global__" not in out and "threadIdx" not in out     # the kernels are translated
     hp = r["hand_port"]
-    assert set(hp) == {"Thrust", "cuRAND"}
-    at = hp["Thrust"]["at"].split()
+    assert set(hp) == {"cuDNN", "NCCL"}
+    at = hp["cuDNN"]["at"].split()
     assert len(at) == 2 and at[0].startswith("main.cpp:") and at[1].startswith("util.cpp:"), hp
-    for name in ("thrust::device_vector", "thrust::reduce", "thrust::raw_pointer_cast", "thrust::sort"):
-        assert name in hp["Thrust"]["calls"]
-    assert "curand_init" in hp["cuRAND"]["calls"] and "curandState" in hp["cuRAND"]["calls"]
+    for name in ("cudnnHandle_t", "cudnnCreate", "cudnnDestroy", "cudnnCreateTensorDescriptor"):
+        assert name in hp["cuDNN"]["calls"]
+    assert "ncclCommInitAll" in hp["NCCL"]["calls"]
     assert "errors" not in r and r["next"].startswith("All other code is translated")
 
 
@@ -325,6 +326,58 @@ def test_project_flags_unit(tmp_path):
     cm = "find_package(OpenMP REQUIRED)\nadd_definitions(-DDOUBLE)\ntarget_link_libraries(a OpenMP::OpenMP_CXX)\n"
     assert core.project_flags([cm]) == {"cflags": ["-DDOUBLE"], "libs": [], "openmp": True}
     assert core.project_flags(["CFLAGS = -O2 # -fopenmp\n"])["openmp"] is False
+    # cmake options, nvcc -lineinfo and per-variant macros are not compiler flags to copy
+    mk = ("all:\n\tcmake -S . -B b -DENABLE_X=ON -DCMAKE_BUILD_TYPE=Release\n"
+          "a:\n\tnvcc -O2 -lineinfo -DK=128 -DSHARED a.cu -lz\nb:\n\tnvcc -O2 -DK=256 -DSHARED a.cu\n")
+    assert core.project_flags([mk]) == {"cflags": ["-O2", "-DSHARED"], "libs": ["-lz"], "openmp": False,
+                                        "variants": ["K"]}
+
+
+def test_cmake_include_directories_are_kept(tmp_path):
+    for d in ("include", "src", "lib/inc", "third"):
+        (tmp_path / d).mkdir(parents=True)
+    top = ("include_directories(${CMAKE_SOURCE_DIR}/include)\n"
+           "target_include_directories(app PUBLIC \"${CMAKE_CURRENT_SOURCE_DIR}/src\" ${OTHER}/x)\n"
+           "target_include_directories(app SYSTEM PRIVATE third)\n"
+           "if(USE_EXTRA)\n  include_directories(extra)\nendif()\n")
+    sub = "target_include_directories(lib PUBLIC inc ${PROJECT_SOURCE_DIR}/include missing)\n"
+    pf = core.project_flags([top, sub], tmp_path, [".", "lib"])
+    assert pf["cflags"] == ["-Iinclude", "-Isrc", "-Ithird", "-Ilib/inc"]
+
+
+def test_build_scripts_c_files_and_fast_math(tmp_path, monkeypatch):
+    """build.sh is read like a Makefile; plain C files are copied and built with gcc;
+    nvcc fast math gets a note that never suggests flushing denormals."""
+    monkeypatch.setenv(core.ROOTS_ENV, str(tmp_path))
+    src = tmp_path / "p"
+    (src / "tools").mkdir(parents=True)
+    (src / "main.cu").write_text(
+        "#include <omp.h>\n#include \"ref.h\"\n__global__ void k(float* x) { x[threadIdx.x] = 1; }\n"
+        "int main() { float* x; cudaMalloc(&x, 4); k<<<1, 1>>>(x); return ref(); }\n")
+    (src / "ref.h").write_text("int ref();\n")
+    (src / "ref.c").write_text("#include \"ref.h\"\nint ref() {\n#pragma omp parallel for\n"
+                               "for (int i = 0; i < 4; i++) {}\nreturn 0; }\n")
+    (src / "tools" / "oracle.c").write_text("#include <math.h>\nint main(void) { return (int)sqrt(4.0); }\n")
+    (src / "build.sh").write_text("#!/bin/bash\nset -e\nnvcc -O3 -use_fast_math -Xcompiler -fopenmp -DFAST "
+                                  "main.cu ref.c -o app\ngcc -O2 -o build/oracle tools/oracle.c -lm\n")
+    (src / "run.sh").write_text("#!/bin/bash\n./app -DNOT_A_FLAG\n")      # runs programs only
+    # a test script that rebuilds a variant is not the build
+    (src / "check.sh").write_text("#!/bin/bash\nls -la\nnvcc -DFAST=0 -DDEBUG main.cu -o dbg\n")
+    r = tproj(str(src), str(tmp_path / "out"), check=False)
+    out = tmp_path / "out"
+    assert (out / "ref.c").read_text() == (src / "ref.c").read_text()
+    assert (out / "tools" / "oracle.c").exists()
+    assert r["files"]["tools/oracle.c"] == "tools/oracle.c"
+    assert "ref.c" not in r.get("not_translated", []) and "build.sh" in r["not_translated"]
+    assert r["build"] == ["gcc -fopenmp -O3 -DFAST -c ref.c",
+                          "icpx -fsycl -std=c++17 -I include -O3 -DFAST main.cpp ref.o -lm -lgomp",
+                          "gcc -O3 -DFAST -o tools/oracle tools/oracle.c -lm"]
+    assert "Port the build files" in r["next"] and "-fgpu-flush-denormals-to-zero" in r["next"]
+    assert "Do not add -fgpu-flush-denormals-to-zero" in r["next"]
+    assert "--use-fast-math" in r["next"]
+    # the flag is accepted, and changes the math functions
+    fast = tcuda("__global__ void f(float* x) { x[0] = expf(x[0]); }\n", flags=["--use-fast-math"])[1]
+    assert fast != tcuda("__global__ void f(float* x) { x[0] = expf(x[0]); }\n")[1]
 
 
 def test_build_keeps_host_flags_and_compiles_openmp_files_with_gxx():
@@ -711,7 +764,7 @@ def test_guide_and_prompt():
     g = server.guide()
     assert g.index("**Translate first.**") < 300 and "translate_project(path, out_dir)" in g
     _says_keep_runtime(g)
-    for word in ("textures", "cuBLAS", "thrust", "dynamic parallelism", "PTX", "--warp=fast"):
+    for word in ("textures", "cuBLAS", "Thrust", "cuDNN", "dynamic parallelism", "PTX", "--warp=fast"):
         assert word in g
     p = server.port_cuda_project("src", "out")
     assert "First call translate_project(path='src', out_dir='out')" in p and server.GUIDE_URI in p

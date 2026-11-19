@@ -204,9 +204,33 @@ DIAGNOSTICS: dict[str, dict[str, str]] = {
         "level": "error",
         "meaning": "A CUDA library (or part of one) that cu2sycl has no SYCL mapping for; its calls are "
                    "left in the output.",
-        "fix": "Port those calls by hand: cuFFT/cuRAND/cuSPARSE/cuSOLVER -> oneMKL, Thrust and CUB "
-               "device-wide algorithms -> oneDPL. translate_project and translate_cuda report "
-               "these per library in hand_port instead of as diagnostics.",
+        "fix": "Port those calls by hand, on the device: cuDNN -> oneDNN, NCCL -> oneCCL, CUB "
+               "device-wide algorithms the shim lacks -> oneDPL or SYCL group algorithms, sparse "
+               "cuSOLVER -> oneMKL sparse or a device solver. translate_project and translate_cuda "
+               "report these per library in hand_port instead of as diagnostics.",
+    },
+    "COND-SYMBOL": {
+        "level": "note",
+        "meaning": "A __device__/__constant__ symbol exists only when certain macros are defined; the "
+                   "translation targets the build without them, so its uses under that condition get "
+                   "no implicit parameter.",
+        "fix": "If the program is built with those macros, translate with the same -D definitions "
+               "in effect (define them in the source or pass them on), or pass the symbol by hand.",
+    },
+    "HD-ITEM-LINEAR": {
+        "level": "warning",
+        "meaning": "A function queries its nd_item itself, and a kernel that reaches it uses warp "
+                   "operations with a multi-dimensional block, so it is launched with the block "
+                   "flattened: there threadIdx.x is the linear thread index and threadIdx.y/.z are 0.",
+        "fix": "Pass the thread indices into the function as parameters, or rebuild them from the "
+               "linear index with the block's dimensions.",
+    },
+    "KERNEL-PTR": {
+        "level": "note",
+        "meaning": "The address of a kernel is taken; it now names the host launch stub that cu2sycl "
+                   "generates for that kernel.",
+        "fix": "Nothing to do if the pointer is only launched or compared; code that passes it to "
+               "cudaFuncGetAttributes-style queries needs a hand port.",
     },
     "VAR-TEMPLATE-SYMBOL": {
         "level": "warning",

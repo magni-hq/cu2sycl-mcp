@@ -60,7 +60,7 @@ MAX_LISTED = 15        # other list fields
 
 CHOICE_FLAGS = {"--warp": ("faithful", "fast"), "--index-type": ("faithful", "native"),
                 "--shared": ("group-local", "accessor")}
-BOOL_FLAGS = ("--plain-launch", "--no-unroll")
+BOOL_FLAGS = ("--plain-launch", "--no-unroll", "--use-fast-math")   # the last: see FAST_MATH_NOTE
 FLAGS_HELP = ("cu2sycl CLI flags: --warp=fast, --index-type=native, --shared=accessor, "
               "--plain-launch, --no-unroll")
 
@@ -86,7 +86,8 @@ def make_options(flags: list[str] | None = None) -> Options:
             raise InvalidInput(f"unknown flag {t!r}; valid: {FLAGS_HELP}")
         i += 1
     return Options(warp=vals["--warp"], index_type=vals["--index-type"], shared=vals["--shared"],
-                   eventless="--plain-launch" not in bools, unroll="--no-unroll" not in bools)
+                   eventless="--plain-launch" not in bools, unroll="--no-unroll" not in bools,
+                   fast_math="--use-fast-math" in bools)
 
 
 # ---------------------------------------------------------------------------
@@ -367,7 +368,14 @@ _HEADER = re.compile(r"[\w./+-]+\.(?:h|hpp|cuh)$|\w+/[\w./]*")
 def _library(name: str) -> str | None:
     if _HEADER.fullmatch(name):
         lib = cu2sycl_tables.unsupported_lib(name)
-        return lib and lib.split()[0]          # "CUB device-wide algorithms" -> "CUB"
+        if lib:
+            return lib.split()[0]              # "CUB device-wide algorithms" -> "CUB"
+        # a library header still in the output although cu2sycl has a shim for it
+        if name.split("/")[-1] == "mma.h":
+            return "WMMA"
+        if name.startswith("cub/"):
+            return "CUB"
+        return next((lib for pat, lib in _LIB_CALL[:-1] if pat.match(name)), None)
     return next((lib for pat, lib in _LIB_CALL if pat.match(name)), None)
 
 
@@ -572,16 +580,25 @@ def cxx_standard(build_texts: list[str], cxx20: bool) -> int:
     return max(std, 20) if cxx20 else std
 
 
+# a shell script that compiles (build.sh), as opposed to one that only runs programs
+_COMPILER_CALL = re.compile(r"(?m)^[^#\n]*\b(?:nvcc|g\+\+|gcc|clang\+\+|icpx|c\+\+)\s")
+_BUILD_SCRIPT = re.compile(r"build|compile|make", re.I)
+_SH_ASSIGN = re.compile(r"^\s*(?:export\s+)?[A-Za-z_]\w*=")
+_FAST_MATH = re.compile(r"-?-use[_-]fast[_-]math\b|-ftz=true\b")
+FAST_MATH_NOTE = ("The original build uses nvcc fast math: flags=[\"--use-fast-math\"] matches its math "
+                  "functions. Do not add -fgpu-flush-denormals-to-zero: on NVIDIA it also zeroes fp16 "
+                  "subnormals. ")
 # host compiler flags of the original build worth keeping (nvcc spells some via -Xcompiler)
 _OPENMP = re.compile(r"-f?openmp\b|-qopenmp\b|\bOpenMP(?:::|_CXX|\b)")
 _OPT = re.compile(r"(?<![\w-])-(O[0-3s]|Ofast)\b")
 _DEF = re.compile(r"(?<![\w-])-D\s?([A-Za-z_]\w*(?:=[\w.+-]+)?)(?=[\s\"')]|$)")
 _INC = re.compile(r"(?<![\w-])-I\s?([\w.][\w./-]*)(?=[\s\"')]|$)")
-_LIB = re.compile(r"(?<![\w-])-l([\w+-]+)\b|(?<![\w-])-pthread\b")
+_LIB = re.compile(r"(?<![\w-])-l(?!ineinfo\b)([\w+-]+)\b|(?<![\w-])-pthread\b")   # not nvcc -lineinfo
 _CUDA_LIB = re.compile(r"cu|nv|cuda", re.I)
 
 
-_CMAKE = re.compile(r"cmake_minimum_required|add_executable\s*\(|add_library\s*\(|\bproject\s*\(", re.I)
+_CMAKE = re.compile(r"cmake_minimum_required|add_executable\s*\(|add_library\s*\(|\bproject\s*\(|\binclude_directories\s*\(|"
+                    r"\btarget_\w+\s*\(", re.I)
 _MK_ASSIGN = re.compile(r"\s*(?:override\s+|export\s+)?([A-Za-z_]\w*)\s*(:=|::=|\?=|\+=|=)\s*(.*?)\s*$")
 _MK_COND = re.compile(r"\s*(?:else\s+)?(ifn?eq)\s*\(\s*([^,]*?)\s*,\s*([^)]*?)\s*\)\s*$"
                       r"|\s*(?:else\s+)?(ifn?eq)\s+[\"']([^\"']*)[\"']\s+[\"']([^\"']*)[\"']\s*$"
@@ -651,28 +668,67 @@ def _cmake_unconditional(text: str) -> str:
     return "\n".join(out)
 
 
-def project_flags(build_texts: list[str], root: Path | None = None) -> dict[str, list[str]]:
+_CMAKE_INC = re.compile(r"\b(target_)?include_directories\s*\(([^)]*)\)", re.I)
+_CMAKE_INC_WORDS = {"PUBLIC", "PRIVATE", "INTERFACE", "SYSTEM", "BEFORE", "AFTER"}
+
+
+def _cmake_includes(text: str, here: str) -> list[str]:
+    """include_directories()/target_include_directories() paths, relative to the root
+    (`here` is the CMakeLists.txt's directory); paths built from other variables are skipped."""
+    out = []
+    for m in _CMAKE_INC.finditer(text):
+        toks = [t.strip("\"'") for t in m.group(2).split()][1 if m.group(1) else 0:]
+        for t in toks:
+            if t.upper() in _CMAKE_INC_WORDS:
+                continue
+            base = here
+            for var, b in (("${CMAKE_SOURCE_DIR}", ""), ("${PROJECT_SOURCE_DIR}", ""),
+                           ("${CMAKE_CURRENT_SOURCE_DIR}", here)):
+                if t.startswith(var):
+                    t, base = t[len(var):].lstrip("/") or ".", b
+            if "$" not in t and not PurePath(t).is_absolute():
+                out.append(os.path.normpath(os.path.join(base, t)).replace("\\", "/"))
+    return out
+
+
+def project_flags(build_texts: list[str], root: Path | None = None,
+                  dirs: list[str] | None = None) -> dict[str, list[str]]:
     """{"cflags", "libs", "openmp"} from the original build files: -O level, -D macros,
     -I directories that exist in the project, OpenMP, and non-CUDA libraries, as the
-    build's default configuration sets them."""
+    build's default configuration sets them. `dirs`: each build file's directory
+    under the root (for CMake's relative include_directories)."""
     clean = [_COMMENT_OR_BUILD.sub("", t) for t in build_texts]
     cmake = [t for t in clean if _CMAKE.search(t)]
-    text = "\n".join(_cmake_unconditional(t) if t in cmake else _make_active(t) for t in clean)
+    # a Makefile or script line that runs cmake passes CMake options, not compiler flags
+    text = "\n".join(_cmake_unconditional(t) if t in cmake else _CMAKE_CALL.sub("", _make_active(t))
+                     for t in clean)
+    cmake_incs = [i for t, d in zip(clean, dirs or ["."] * len(clean)) if t in cmake
+                  for i in _cmake_includes(_cmake_unconditional(t), d)]
     opt = _OPT.search(text)
     level = opt.group(1) if opt else \
         "O3" if any(re.search(r"CMAKE_BUILD_TYPE\s+\"?Release", t) for t in cmake) else None
     defs = dict.fromkeys(d for d in _DEF.findall(text) if not d.startswith(("__CUDA", "CUDA_ARCH")))
-    incs = dict.fromkeys(i for i in _INC.findall(text)
+    # a macro given different values (one per program variant) is left to the user
+    values: dict[str, set[str]] = {}
+    for d in defs:
+        values.setdefault(d.partition("=")[0], set()).add(d)
+    variants = sorted(n for n, v in values.items() if len(v) > 1)
+    defs = [d for d in defs if d.partition("=")[0] not in variants]
+    incs = dict.fromkeys(i for i in [*_INC.findall(text), *cmake_incs]
                          if "cuda" not in i.lower() and (root is None or (root / i).is_dir()))
     libs = dict.fromkeys(m.group(0) for m in _LIB.finditer(text)
                          if not (m.group(1) and _CUDA_LIB.match(m.group(1))) and m.group(1) != "gomp")
     cflags = ([f"-{level}"] if level else []) + [f"-D{d}" for d in defs] + [f"-I{i}" for i in incs]
     # CMake: find_package(OpenMP) / OpenMP::OpenMP_CXX often sit inside if(OpenMP_FOUND)
     openmp = bool(_OPENMP.search(text)) or any(_OPENMP.search(t) for t in cmake)
-    return {"cflags": cflags, "libs": list(libs), "openmp": openmp}
+    pf = {"cflags": cflags, "libs": list(libs), "openmp": openmp}
+    if variants:
+        pf["variants"] = variants
+    return pf
 
 
 _COMMENT_OR_BUILD = re.compile(r"(?m)#.*$")      # make/cmake comments
+_CMAKE_CALL = re.compile(r"(?m)^.*\bcmake\s.*$")
 
 
 _OMP_PRAGMA = re.compile(r"^[ \t]*#[ \t]*pragma[ \t]+omp\b", re.M)
@@ -697,22 +753,37 @@ def _uses_omp(unit: str, texts: dict[str, str]) -> bool:
 
 
 def build_commands(units: list[str], texts: dict[str, str], std: int = 17,
-                   pf: dict | None = None) -> str | list[str]:
+                   pf: dict | None = None, c_units: list[str] | None = None) -> str | list[str]:
     """One compile command, or one per program when several units define main()
     (a directory holding variants such as main.cu and main-um.cu). The original
     build's flags are kept; with OpenMP, files without SYCL code are compiled by g++,
-    since DPC++ clang++ ships no OpenMP runtime."""
+    since DPC++ clang++ ships no OpenMP runtime. Plain C files (`c_units`, copied
+    as they are) go to gcc: as objects linked in, or as their own program with main()."""
     pf = pf or {"cflags": [], "libs": [], "openmp": False}
     flags = " ".join(pf["cflags"])
     build = BUILD.replace("c++17", f"c++{std}") + (flags + " " if flags else "")
-    pre, objs, libs = [], [], list(pf["libs"])
+    pre, objs, libs, progs = [], [], list(pf["libs"]), []
+    c_objs: dict[str, list[str]] = {}            # gcc options -> C files compiled to objects
+    for c in c_units or []:
+        omp = "-fopenmp " if pf["openmp"] and _uses_omp(c, texts) else ""
+        opts = f"gcc {omp}{flags + ' ' if flags else ''}"
+        if _MAIN.search(_COMMENT_OR_STRING.sub(" ", texts.get(c, ""))):
+            progs.append(f"{opts}-o {PurePath(c).with_suffix('').as_posix()} "
+                         + " ".join([c, *pf["libs"], *([] if "-lm" in pf["libs"] else ["-lm"])]))
+        else:
+            c_objs.setdefault(opts, []).append(c)
+            objs.append(PurePath(c).with_suffix(".o").name)
+            if omp and "-lgomp" not in libs:
+                libs.append("-lgomp")
+    pre += [f"{opts}-c " + " ".join(cs) for opts, cs in c_objs.items()]
     if pf["openmp"]:
         host = [u for u in units if "sycl" not in texts.get(u, "")]
         if host:
             pre.append(f"g++ -std=c++{std} -fopenmp {flags + ' ' if flags else ''}-c " + " ".join(host))
-            objs = [PurePath(u).with_suffix(".o").name for u in host]
+            objs += [PurePath(u).with_suffix(".o").name for u in host]
             units = [u for u in units if u not in host]
-            libs.append("-lgomp")
+            if "-lgomp" not in libs:
+                libs.append("-lgomp")
         if any(_uses_omp(u, texts) for u in units):
             build += "-fopenmp "                # OpenMP inside SYCL files needs icpx
     tail = " ".join(objs + libs)
@@ -723,7 +794,7 @@ def build_commands(units: list[str], texts: dict[str, str], std: int = 17,
     else:
         shared = [u for u in units if u not in mains]
         cmds = [build + " ".join([*shared, m]) + tail for m in mains]
-    cmds = pre + cmds
+    cmds = pre + (cmds if units or objs or not progs else []) + progs
     return cmds[0] if len(cmds) == 1 else cmds
 
 
@@ -792,6 +863,21 @@ def _translate_project(path: str, out_dir: str, flags: list[str] | None = None,
         dst.write_text(r.text, encoding="utf-8", errors="surrogateescape", newline="")
         manifest[rel_out] = new
         written[rel_in.as_posix()] = rel_out
+    # plain C files (host code, often a separate tool or test oracle) are copied as they are
+    c_units = []
+    for o in [o for o in others if PurePath(o).suffix == ".c" and (root / o).stat().st_size < 1 << 20]:
+        text = (root / o).read_text(encoding="utf-8", errors="surrogateescape")
+        others.remove(o)
+        texts[o] = text
+        c_units.append(o)
+        cur, new = _file_sha(out / o), _sha(text)
+        if cur is not None and cur != new and cur != manifest.get(o) and not overwrite:
+            kept.append(o)
+            continue
+        (out / o).parent.mkdir(parents=True, exist_ok=True)
+        (out / o).write_text(text, encoding="utf-8", errors="surrogateescape", newline="")
+        manifest[o] = new
+        written[o] = o
     shutil.copytree(RUNTIME_DIR, out / "include", dirs_exist_ok=True,
                     ignore=shutil.ignore_patterns("__pycache__"))
     out.mkdir(parents=True, exist_ok=True)
@@ -818,25 +904,38 @@ def _translate_project(path: str, out_dir: str, flags: list[str] | None = None,
         result["not_translated"] = others[:MAX_LISTED] + ([f"+{len(others) - MAX_LISTED} more"]
                                                           if len(others) > MAX_LISTED else [])
     result["runtime"] = RUNTIME_NOTE
-    build = any(Path(o).name.lower() in ("makefile", "cmakelists.txt") or o.endswith((".mk", ".cmake"))
-                for o in others)
-    # what to compile, run from out_dir; -D/-I flags of the original build still apply
-    build_texts = []
+    # what to compile, run from out_dir; -D/-I flags of the original build still apply.
+    # Build files: Makefiles, CMake, and shell scripts that run a compiler (build.sh).
+    build_texts, build_dirs = [], []
     for o in others:
         f = root / o
-        if (f.name.lower() in ("makefile", "cmakelists.txt") or f.suffix.lower() in (".mk", ".cmake")) \
-                and f.stat().st_size < 1 << 20:
+        if f.stat().st_size >= 1 << 20:
+            continue
+        if f.name.lower() in ("makefile", "cmakelists.txt") or f.suffix.lower() in (".mk", ".cmake"):
             build_texts.append(f.read_text(encoding="utf-8", errors="replace"))
+            build_dirs.append(PurePath(o).parent.as_posix())
+        elif f.suffix.lower() == ".sh" and _BUILD_SCRIPT.search(f.stem):
+            # build.sh / compile.sh: its compiler calls and variable assignments (test and
+            # bench scripts often rebuild variants with other -D values: not read)
+            t = "\n".join(line for line in f.read_text(encoding="utf-8", errors="replace").splitlines()
+                          if _COMPILER_CALL.match(line) or _SH_ASSIGN.match(line))
+            if _COMPILER_CALL.search(t):
+                build_texts.append(t)
+                build_dirs.append(PurePath(o).parent.as_posix())
+    build = bool(build_texts)
     std = cxx_standard(build_texts, any(d.code == "CXX20" for d in diags.items))
-    pf = project_flags(build_texts, root)
-    result["build"] = build_commands(build_units, texts, std, pf)
+    pf = project_flags(build_texts, root, build_dirs)
+    result["build"] = build_commands(build_units, texts, std, pf, c_units)
     cmds = result["build"] if isinstance(result["build"], list) else [result["build"]]
     # for translate_project's syntax check (popped by the server, not sent)
     result["_check_flags"] = [f"-std=c++{std}", *(f for f in pf["cflags"] if f[:2] in ("-D", "-I"))]
     result["next"] = (HAND_PORT_NOTE if libs else "") + \
         ("Fix each diagnostic (see fix). " if groups else "") + \
         ("Port the build files (keep their -D/-I flags). " if build else "") + \
+        (f"The original build gives {', '.join(pf['variants'])} a different value per program: add the "
+         "right -D to each build command. " if pf.get("variants") else "") + \
         ("OpenMP in SYCL files needs icpx; with DPC++ clang++ move that host code to a g++ file. "
          if any("-fsycl" in c and "-fopenmp" in c for c in cmds) else "") + \
+        (FAST_MATH_NOTE if any(_FAST_MATH.search(_COMMENT_OR_BUILD.sub("", t)) for t in build_texts) else "") + \
         "Build in out_dir with the build command, then run the program's tests."
     return result
