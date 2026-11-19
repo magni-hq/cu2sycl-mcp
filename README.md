@@ -8,6 +8,32 @@ source-to-source translator.
 The server is a thin wrapper: all translation is done by the `cu2sycl` package.
 It runs over stdio.
 
+## Does it help?
+
+Yes, on large projects. In the latest pre-registered evaluation, agents ported fresh,
+sealed CUDA code that nobody had tuned on: 10 projects of 1k–22k lines and 15 programs of
+275–1.6k lines. Each was ported three ways: by an agent alone ("raw"), by an agent with
+this server available, and by an agent told to call `translate_project` first. Every port
+was built and run next to CUDA on an NVIDIA L4, and counted only if its output matched
+CUDA's
+([full results](https://github.com/amw720386/cuda-to-sycl/blob/main/bench/results/agentport.md),
+"Final evaluation 4"):
+
+| set | arm | ports that match CUDA | speed vs CUDA (geomean) | agent minutes (median) | tokens (median) |
+|---|---|---|---|---|---|
+| large (10) | raw agent | 8 | 0.89x | 7.3 | 176k |
+| large (10) | agent + this server | **10** | 1.13x | 7.2 | 129k |
+| large (10) | agent, translate first | 9 | 1.10x | **4.8** | **127k** |
+| small (15) | raw agent | 15 | 0.96x | 3.3 | 95k |
+| small (15) | agent + this server | 15 | **1.01x** | 3.3 | 98k |
+| small (15) | agent, translate first | 15 | 0.95x | **2.3** | 102k |
+
+On large projects, agents using the server got more ports right, produced faster code and
+used about 27% fewer tokens. On small programs all three were correct. The evaluation
+before this one showed the same ordering on large projects (raw 6, server 7,
+translate-first 9 of 10). The sets are small, so read the differences as indicative, not
+conclusive.
+
 ## Tools
 
 | tool | what it does |
