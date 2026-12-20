@@ -21,14 +21,13 @@
    `-fsycl-targets=nvptx64-nvidia-cuda`. `compile` holds syntax-check errors.
    Then run the program's own tests.
 
-**Not supported** (port by hand): textures/surfaces, dynamic parallelism,
-grid-wide cooperative groups, inline PTX, the driver API, NVRTC, cuDNN, NCCL,
-CUDA graphs. Plain-SYCL shims in `include/cu2sycl` cover most of cuBLAS,
-cuSPARSE, dense cuSOLVER, cuFFT, cuRAND, Thrust, CUB, WMMA and `__half`/bf16:
-keep them; `hand_port` lists the calls they miss.
+**Not supported** (port by hand): `texture<>` textures (not
+objects), surfaces, dynamic parallelism, recursion, grid-wide groups, driver API, NVRTC, cuDNN, NCCL. Inline PTX: NVIDIA only. Shims in
+`include/cu2sycl` cover most of cuBLAS, cuSPARSE, dense cuSOLVER, cuFFT, cuRAND,
+Thrust, CUB, WMMA and fp16/bf16: keep them; `hand_port` lists the gaps.
 
 **Approximated:**
-- Warp masks are taken as full (PARTIAL-MASK).
+- Warp masks are taken as full, except in NVIDIA shuffles and votes.
 - `__activemask()` is taken as the full warp.
 - `__CUDA_ARCH__` checks become device-only.
 
