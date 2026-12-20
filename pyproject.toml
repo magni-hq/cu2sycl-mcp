@@ -10,12 +10,23 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "Ahamed Mohamed Wajibu" }]
+keywords = ["mcp", "cuda", "sycl", "gpu", "claude", "ai-agents"]
+classifiers = [
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Code Generators",
+]
 dependencies = [
     "mcp>=2,<3",
     # cu2sycl is not on PyPI; install it first from its repository:
-    #   pip install "cu2sycl @ git+https://github.com/amw720386/cuda-to-sycl.git"
+    #   pip install git+https://github.com/magni-hq/cuda-to-sycl
     "cu2sycl>=0.1",
 ]
+
+[project.urls]
+Repository = "https://github.com/magni-hq/cu2sycl-mcp"
+cu2sycl = "https://github.com/magni-hq/cuda-to-sycl"
 
 [project.optional-dependencies]
 test = ["pytest>=7"]

@@ -31,9 +31,10 @@ int main() {
 
 WARP = """\
 __global__ void k(float* v) {
+  int same = __match_any_sync(0x0000ffff, threadIdx.x / 2);
   float x = v[threadIdx.x];
-  x += __shfl_down_sync(0x0000ffff, x, 1);
-  v[threadIdx.x] = x;
+  x += __shfl_down_sync(0xffffffff, x, 1);
+  v[threadIdx.x] = x + same;
 }
 """
 
@@ -108,7 +109,7 @@ def test_translate_cuda_round_trip():
 def test_translate_cuda_diagnostics_grouped_with_fix():
     head, _ = tcuda(WARP, filename="warp.cu")
     g = codes(head)["PARTIAL-MASK"]
-    assert g["level"] == "warning" and g["n"] == 1 and g["at"][0].startswith("warp.cu:3: ")
+    assert g["level"] == "warning" and g["n"] == 1 and g["at"][0].startswith("warp.cu:2: ")
     assert g["fix"] == catalog.DIAGNOSTICS["PARTIAL-MASK"]["fix"]
     assert head["warnings"] == 1
 

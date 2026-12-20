@@ -1,38 +1,68 @@
 # cu2sycl-mcp
 
-An [MCP](https://modelcontextprotocol.io) server that lets AI assistants such as
-Claude Code and Claude Desktop port CUDA code to SYCL 2020 with
-[cu2sycl](https://github.com/amw720386/cuda-to-sycl), a CUDA → SYCL
-source-to-source translator.
+An [MCP](https://modelcontextprotocol.io) server that lets AI agents such as Claude Code port CUDA code to SYCL 2020
+with [cu2sycl](https://github.com/magni-hq/cuda-to-sycl).
 
-The server is a thin wrapper: all translation is done by the `cu2sycl` package.
-It runs over stdio.
+On 10 projects of 1,000 to 22,000 lines, agents with this server got **all 10 ports right**. The same agents working
+alone got 8, and used 36% more tokens at the median.
 
-## Does it help?
+## Install
 
-Yes, on large projects. In the latest pre-registered evaluation, agents ported fresh,
-sealed CUDA code that nobody had tuned on: 10 projects of 1k–22k lines and 15 programs of
-275–1.6k lines. Each was ported three ways: by an agent alone ("raw"), by an agent with
-this server available, and by an agent told to call `translate_project` first. Every port
-was built and run next to CUDA on an NVIDIA L4, and counted only if its output matched
-CUDA's
-([full results](https://github.com/amw720386/cuda-to-sycl/blob/main/bench/results/agentport.md),
-"Final evaluation 4"):
+Needs Python 3.10 or newer.
 
-| set | arm | ports that match CUDA | speed vs CUDA (geomean) | agent minutes (median) | tokens (median) |
-|---|---|---|---|---|---|
-| large (10) | raw agent | 8 | 0.89x | 7.3 | 176k |
-| large (10) | agent + this server | **10** | 1.13x | 7.2 | 129k |
-| large (10) | agent, translate first | 9 | 1.10x | **4.8** | **127k** |
-| small (15) | raw agent | 15 | 0.96x | 3.3 | 95k |
-| small (15) | agent + this server | 15 | **1.01x** | 3.3 | 98k |
-| small (15) | agent, translate first | 15 | 0.95x | **2.3** | 102k |
+```bash
+pip install git+https://github.com/magni-hq/cuda-to-sycl git+https://github.com/magni-hq/cu2sycl-mcp
+```
 
-On large projects, agents using the server got more ports right, produced faster code and
-used about 27% fewer tokens. On small programs all three were correct. The evaluation
-before this one showed the same ordering on large projects (raw 6, server 7,
-translate-first 9 of 10). The sets are small, so read the differences as indicative, not
-conclusive.
+### Claude Code
+
+Run this from the project you want to port. The server can then read and write inside that directory.
+
+```bash
+claude mcp add cu2sycl -- cu2sycl-mcp
+```
+
+Then ask for the port, for example "port this project to SYCL in ../myproject-sycl". To allow directories other than
+the current one, list them, separated by `:` (`;` on Windows):
+
+```bash
+claude mcp add cu2sycl -e CU2SYCL_MCP_ROOTS=/path/to/cuda-src:/path/to/sycl-out -- cu2sycl-mcp
+```
+
+### Claude Desktop
+
+In Settings, Developer, Edit Config, add the server and restart Claude Desktop. It doesn't start servers in your project
+directory, so set the roots and use the full path to the command:
+
+```json
+{
+  "mcpServers": {
+    "cu2sycl": {
+      "command": "/home/me/venv/bin/cu2sycl-mcp",
+      "env": { "CU2SYCL_MCP_ROOTS": "/home/me/projects" }
+    }
+  }
+}
+```
+
+Other MCP clients work the same way. The server talks over stdio.
+
+## Results
+
+The test used sealed CUDA code nobody had tuned on, ported by Claude Code agents with Opus 5.5. Every port was built and
+run next to CUDA on an NVIDIA L4, and it counts only if its output matches CUDA's.
+
+| 10 large projects | Agent alone | With this server | Told to translate first |
+|---|---:|---:|---:|
+| Ports that match CUDA | 8 | **10** | 9 |
+| Speed against CUDA, geomean of its passes | 0.89x | **1.13x** | 1.10x |
+| Agent time, median | 7.3 min | 7.2 min | **4.8 min** |
+| Tokens, median | 176k | 129k | **127k** |
+
+On 15 smaller programs, of 275 to 1,600 lines, all three got everything right. An earlier round on other large projects
+came out in the same direction: 6 alone, 7 with the server, 9 told to translate first. Ten projects is a small set, so
+take this as a sign, not proof.
+[Full results](https://github.com/magni-hq/cuda-to-sycl/blob/main/bench/results/agentport.md), under "Final evaluation 4".
 
 ## Tools
 
@@ -72,7 +102,7 @@ cu2sycl cannot translate), and a prompt, `port_cuda_project(path, out_dir)`.
   miss, and libraries with no shim (cuDNN, NCCL, NVRTC, the driver API), come back
   in `hand_port`: one entry per library with the calls, the first line in each
   output file and what to port them to. An unsupported library never stops the
-  rest of the project from being translated. Other leftovers (textures, kernel
+  rest of the project from being translated. Other leftovers (texture references, kernel
   syntax after a parse problem) are reported as `UNTRANSLATED` with their line in
   the output file.
 * **Run-time hazards are flagged.** Code that translates cleanly but can hang or
@@ -106,85 +136,6 @@ cu2sycl cannot translate), and a prompt, `port_cuda_project(path, out_dir)`.
 * **Hand fixes are safe.** `translate_project` records what it wrote in
   `out_dir/.cu2sycl-manifest.json`. A re-run does not overwrite a file that has
   changed since then (or that it did not write) unless `overwrite=true` is passed.
-
-## Install
-
-Python 3.10 or newer. cu2sycl is not on PyPI, so install it first.
-
-From GitHub (both repositories are private, so git needs access to them):
-
-```bash
-pip install "cu2sycl @ git+https://github.com/amw720386/cuda-to-sycl.git"
-pip install "cu2sycl-mcp @ git+https://github.com/amw720386/cu2sycl-mcp.git"
-```
-
-For development, with both repositories checked out side by side:
-
-```bash
-git clone https://github.com/amw720386/cuda-to-sycl.git
-git clone https://github.com/amw720386/cu2sycl-mcp.git
-cd cu2sycl-mcp
-python -m venv .venv
-.venv/bin/pip install -e ../cuda-to-sycl -e ".[test]"     # Windows: .venv\Scripts\pip
-.venv/bin/python -m pytest -q
-```
-
-This installs the `cu2sycl-mcp` command. Use its absolute path (for example
-`/home/me/cu2sycl-mcp/.venv/bin/cu2sycl-mcp`, or `...\.venv\Scripts\cu2sycl-mcp.exe`
-on Windows) when it is not on `PATH`.
-
-## Register the server
-
-### Claude Code
-
-Run this from the project you want to port. The server may then read and write
-inside that directory:
-
-```bash
-claude mcp add cu2sycl -- cu2sycl-mcp
-```
-
-To allow other directories, or a fixed set of them:
-
-```bash
-claude mcp add cu2sycl -e CU2SYCL_MCP_ROOTS=/path/to/cuda-src:/path/to/sycl-out -- cu2sycl-mcp
-```
-
-The same as JSON (for `claude mcp add-json` or a project `.mcp.json`):
-
-```json
-{
-  "mcpServers": {
-    "cu2sycl": {
-      "type": "stdio",
-      "command": "cu2sycl-mcp",
-      "env": { "CU2SYCL_MCP_ROOTS": "/path/to/cuda-src:/path/to/sycl-out" }
-    }
-  }
-}
-```
-
-### Claude Desktop
-
-Add the server to `claude_desktop_config.json` (Settings → Developer → Edit Config;
-on macOS `~/Library/Application Support/Claude/claude_desktop_config.json`, on
-Windows `%APPDATA%\Claude\claude_desktop_config.json`) and restart Claude Desktop.
-Claude Desktop does not start servers in your project directory, so set
-`CU2SYCL_MCP_ROOTS` and use the absolute path to the command:
-
-```json
-{
-  "mcpServers": {
-    "cu2sycl": {
-      "command": "/home/me/cu2sycl-mcp/.venv/bin/cu2sycl-mcp",
-      "env": { "CU2SYCL_MCP_ROOTS": "/home/me/projects" }
-    }
-  }
-}
-```
-
-On Windows, use `C:\\...\\.venv\\Scripts\\cu2sycl-mcp.exe` as the command and
-separate several roots with `;`.
 
 ## Configuration
 
@@ -226,9 +177,13 @@ directory that `translate_project` writes by default.
 * Relative paths resolve against the server's working directory. A refusal says so;
   agents should pass absolute paths.
 
-## Tests
+## Development
 
 ```bash
+git clone https://github.com/magni-hq/cuda-to-sycl
+git clone https://github.com/magni-hq/cu2sycl-mcp
+cd cu2sycl-mcp
+pip install -e ../cuda-to-sycl -e ".[test]"
 python -m pytest -q
 ```
 
@@ -240,4 +195,4 @@ stand-in compiler. Compiling with a real SYCL compiler is not part of the test s
 
 ## License
 
-MIT. cu2sycl itself is licensed under Apache-2.0.
+[MIT](LICENSE). cu2sycl itself is under Apache-2.0. Not affiliated with NVIDIA or Intel.

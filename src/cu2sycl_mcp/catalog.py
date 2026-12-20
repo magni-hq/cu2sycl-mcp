@@ -71,6 +71,13 @@ DIAGNOSTICS: dict[str, dict[str, str]] = {
                "contribute an identity value. A full-mask literal or a named full-mask constant "
                "(FULL_MASK, 0xffffffff) avoids the warning.",
     },
+    "WARP-WIDTH": {
+        "level": "note",
+        "meaning": "With --sub-group-size N, says whether this kernel runs with N-lane sub-groups or keeps "
+                   "32 lanes, and why.",
+        "fix": "No action needed. To let a kernel switch, write its lane-dependent code in terms of "
+               "warpSize, or name the project's own constant with --warp-size-symbol.",
+    },
     "ACTIVEMASK": {
         "level": "warning",
         "meaning": "__activemask() is exact only on NVIDIA targets; elsewhere it returns 0xffffffff, "
