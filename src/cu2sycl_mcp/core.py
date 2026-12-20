@@ -150,13 +150,15 @@ def leftovers(text: str) -> list[tuple[int, str]]:
     for m in _INCLUDE.finditer(text):
         found.setdefault(m.group(1), text.count("\n", 0, m.start()) + 1)
     code = _INCLUDE_LINE.sub(_blank, _COMMENT_OR_STRING.sub(_blank, text))
+    # the runtime's tex1Dfetch, tex2D, ... read texture objects, not texture<> references
+    texture_refs = re.search(r"\btexture\s*<", code) is not None
     for m in _LEFTOVER.finditer(code):
         name = re.sub(r"\s+", "", m.group(0))
         base = name.split(".")[0]
         # host code may name its own dim3 variables blockDim/gridDim (cu2sycl leaves those)
         if base in _BUILTINS and re.search(rf"\b(?:dim3|uint3|int|unsigned|size_t|auto)\s*[&*]?\s*{base}\b", code):
             continue
-        if _shimmed(name):
+        if _shimmed(name) and not (texture_refs and re.match(r"tex[123C]", name)):
             continue
         found.setdefault(name, code.count("\n", 0, m.start()) + 1)
     return sorted((ln, n) for n, ln in found.items())
